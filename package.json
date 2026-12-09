@@ -1,0 +1,30 @@
+{
+  "name": "ai-design-harness",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "An open-source multi-agent harness for AI-powered web design, implementation, and iterative visual refinement.",
+  "engines": {
+    "node": "24.x"
+  },
+  "packageManager": "pnpm@9.15.9",
+  "scripts": {
+    "cli": "node dist/cli.js",
+    "lint": "eslint . --max-warnings 0",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "build": "tsc -p tsconfig.build.json"
+  },
+  "dependencies": {
+    "commander": "12.1.0",
+    "zod": "4.4.3"
+  },
+  "devDependencies": {
+    "@types/node": "24.13.5",
+    "eslint": "10.6.0",
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.62.0",
+    "vite": "8.3.5",
+    "vitest": "5.0.3"
+  }
+}

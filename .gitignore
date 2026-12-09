@@ -1,0 +1,22 @@
+# Dependencies and generated files
+node_modules/
+.pnpm-store/
+dist/
+coverage/
+.vitest/
+artifacts/
+runs/
+*.log
+*.tsbuildinfo
+
+# Local secrets and credentials
+.env
+.env.*
+!.env.example
+.npmrc
+.aws/
+secrets/
+*.pem
+*.key
+*.p12
+*.pfx
