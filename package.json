@@ -10,9 +10,10 @@
   "packageManager": "pnpm@9.15.9",
   "scripts": {
     "cli": "node dist/cli.js",
+    "stitch:spike": "node dist/tools/stitch-spike.js",
     "lint": "eslint . --max-warnings 0",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run",
+    "test": "vitest run && node --test test/stitch.node.mjs",
     "build": "tsc -p tsconfig.build.json"
   },
   "dependencies": {
