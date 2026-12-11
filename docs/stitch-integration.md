@@ -13,7 +13,7 @@
 1. 対象アカウントの現在の利用条件・残り利用枠・課金設定と対象プロジェクトの編集権限を操作者が確認する。追加費用が不明な場合は明示的な許可を得る。同時操作がない専用の `DESIGN_V2` プロジェクトを使用する。
 2. 下記の認証手順で環境変数を設定し、`pnpm build` と `pnpm run stitch:spike --list-tools-v2` で構築・スキーマを確認する。
 3. 操作者が生成を許可したときだけ `pnpm run stitch:spike --confirm-free` を **1 回**実行する。このコマンドは固定プロンプトを送信する。失敗やタイムアウト時も再送しない。
-4. `PENDING` と `run` が返れば Stitch 上を確認し、`pnpm run stitch:spike --resume <run>` で読み取りのみを実行する。複数候補などで関連画面を確定できない場合は、`--list-screens` で確認後、操作者が対象 ID を特定して `--fetch-screen <id>` を使う。差分だけでは並行操作で作成された画面との因果関係は証明できない。
+4. `PENDING` と `run` が返れば Stitch 上を確認し、`pnpm run stitch:spike --resume <run>` で Stitch への読み取りと成果物のローカル保存を行う。複数候補などで関連画面を確定できない場合は、`--list-screens` で確認後、操作者が対象 ID を特定して `--fetch-screen <id>` を使う。差分だけでは並行操作で作成された画面との因果関係は証明できない。
 5. `artifacts/` の `screen.html` と `metadata.json` を確認し、ブラウザで表示を検証する。`partial` と終了コード 2 は PNG が不足する結果であり、画像取得の成功として扱わない。生成物に認証情報が含まれていないか共有前に確認する。
 
 ## V2 生成と成果物取得
@@ -64,7 +64,11 @@ HTML と PNG の両方を取得した場合のみ `complete`、PNG が不足し�
 
 Google Labs の公開手順には引数の表記差があるため、実際のサーバーが `tools/list` で返す `inputSchema` を使って引数名を選びます。未対応の必須引数があれば送信を中止します。`--list-tools-v2` では 4 ツールの完全な入力スキーマを確認でき、従来 `otherRequiredCount` に集約された名前も `required` から確認できます。出力中の設定済み API キーは伏せます。[生成・タイムアウト時の手順](https://github.com/google-labs-code/stitch-skills/blob/main/plugins/stitch-design/skills/generate-design/SKILL.md) · [V2 ファイル取得手順](https://github.com/google-labs-code/stitch-skills/blob/main/plugins/stitch-design/skills/manage-design-system/SKILL.md)
 
-生成用には、他の操作が同時に走らない専用プロジェクトを使ってください。生成前のスナップショットを `artifacts/stitch-v2-*/baseline.json` に保存します。既存の ID またはパスに一致する画面は除外し、候補が複数あれば取得しません。差分だけでは、別の操作者や以前の保留ジョブが同時に作った新規画面の由来は証明できません。タイムアウト後は公式手順に従い `canvas_list` で確認し、まだ画面が出ていなければ `--resume` で読み取りだけを行います。V1 へのフォールバックや生成の再送はありません。
+生成前後の差分で画面を特定するため、**同時編集や未完了ジョブのない専用プロジェクトが必要です**。生成前のスナップショットを `artifacts/stitch-v2-*/baseline.json` に保存します。既存の ID またはパスに一致する画面は除外し、候補が複数あれば取得しません。差分だけでは、別の操作者や以前の保留ジョブが同時に作った新規画面の由来は証明できません。タイムアウト後は公式手順に従い `canvas_list` で確認し、まだ画面が出ていなければ `--resume` で Stitch の読み取りとローカル保存を行います。V1 へのフォールバックや生成の再送はありません。
+
+`--resume` は同じプロジェクト ID の `baseline.json` が残る生成実行を再確認します。生成を再送しませんが、対象の HTML 等は再取得します。すでに成果物を保存済みの同じ実行へ再度 `--resume` すると、上書き禁止により `file-save` で `SAVE` エラーになります。既存の成果物は維持されます。`--fetch-screen` が作成した実行ディレクトリには生成前の `baseline.json` がないため、`--resume` の対象にはできません。
+
+後続課題として、`conversationMessageId` 等を使った生成と画面の対応付け、`stitch.ts` の責務分割、PNG の完全性検証を検討します。現在の PNG 検証は Base64 とシグネチャの確認であり、画像全体の正常性を保証しません。
 
 認証情報は従来のマスク入力手順で環境変数へ設定し、PowerShell で次を実行します。
 
@@ -79,21 +83,17 @@ if ($LASTEXITCODE -ne 0) { throw 'V2 schema discovery failed.' }
 
 MVP は既存の MCP トランスポートを再利用します。SDK 0.3.5 は読み取り比較で動作確認済みですが、V2 のツール呼び出しに置き換えても公開スキーマからの入力判定や生成前後の照合は必要です。現時点では SDK を本体の依存に加えません。PNG の取得方法は未確認です。テストは実環境で報告された構造を含むモックを使用します。[Stitch SDK のツールクライアント](https://github.com/google-labs-code/stitch-sdk/blob/main/packages/sdk/README.md)
 
-## 従来の V1 検証記録
-
-以下の V1 の生成・`download_file` に関する説明は過去の比較記録です。現在の `--confirm-free` と `--fetch-screen` は上記 V2 経路です。
-
 ## 公式の接続方法
 
 | 経路 | 確認できた内容 |
 | --- | --- |
 | TypeScript SDK | Google Labs が `@google/stitch-sdk` を公開しています。現行のパッケージ README には `stitch.project(id)`、`project.generate(prompt)`、`generation.first`、`screen.getHtml()`、`screen.getImage()` が記載されています。パッケージ README のメソッド表では HTML 本文と画像バイトを返し、URL は別のアクセサーで取得します。SDK リポジトリは Google の公式サポート対象外と明記しています。[SDK のパッケージ README](https://github.com/google-labs-code/stitch-sdk/blob/main/packages/sdk/README.md) · [リポジトリ README](https://github.com/google-labs-code/stitch-sdk#disclaimer) |
-| MCP | Google Cloud の一覧に Stitch（Beta）と `https://stitch.googleapis.com/mcp` が掲載されています。Google Labs の手順には世代別のツールがあります。今回は同エンドポイントで v1 系の `generate_screen_from_text`、`get_screen`、`download_file` を使用します。[Google Cloud 対応製品一覧](https://docs.cloud.google.com/mcp/supported-products) · [MCP セットアップ](https://stitch.google.com/docs/mcp/setup) · [Google Labs の生成手順](https://github.com/google-labs-code/stitch-skills/blob/main/plugins/stitch-design/skills/generate-design/SKILL.md) |
+| MCP | Google Cloud の一覧に Stitch（Beta）と `https://stitch.googleapis.com/mcp` が掲載されています。現在の生成・取得は `/mcp/v2` の `conversation_send_message`、`canvas_list`、`file_get` を使用します。[Google Cloud 対応製品一覧](https://docs.cloud.google.com/mcp/supported-products) · [MCP セットアップ](https://stitch.google.com/docs/mcp/setup) · [Google Labs の生成手順](https://github.com/google-labs-code/stitch-skills/blob/main/plugins/stitch-design/skills/generate-design/SKILL.md) |
 | Google Stitch API | Google Cloud の Stitch API を有効化する手順は Gemini Enterprise コネクタ向けにも公開されています。調査した公式資料では、今回の生成を実行する一般公開の単独 REST API リファレンスは確認できませんでした。[Google Cloud のコネクタ設定](https://docs.cloud.google.com/gemini/enterprise/docs/connectors/googlestitch/third-party-config) |
 
 Stitch のセットアップ／リファレンスページは、この調査環境では本文を抽出できませんでした。実装で使うツール名、引数、応答構造は Google Labs 公開 SDK の生成コードと MCP の手順で照合しました。[SDK の生成コード](https://github.com/google-labs-code/stitch-sdk/blob/main/packages/sdk/generated/src/project.ts) · [ツール応答型](https://github.com/google-labs-code/stitch-sdk/blob/main/packages/sdk/generated/src/responses.generated.ts) · [成果物取得手順](https://github.com/google-labs-code/stitch-skills/blob/main/plugins/stitch-design/skills/manage-design-system/SKILL.md)
 
-今回は Node.js 24 の `fetch` で公開 MCP エンドポイントを呼びます。既存の CLI に依存関係を増やさず、生成を 1 回に固定し、成果物を認証済みの `download_file` で取得できます。HTTP 上の初期化、セッションヘッダー、JSON／SSE 応答は MCP の仕様に沿って処理します。[MCP のライフサイクル](https://modelcontextprotocol.io/specification/2025-06-18/basic/lifecycle) · [HTTP トランスポート仕様](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports)
+現在は Node.js 24 の `fetch` で V2 の MCP エンドポイントを呼びます。生成は 1 回に固定し、成果物は認証済みの `file_get` で取得します。HTTP 上の初期化、セッションヘッダー、JSON／SSE 応答を処理します。[MCP のライフサイクル](https://modelcontextprotocol.io/specification/2025-06-18/basic/lifecycle) · [HTTP トランスポート仕様](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports)
 
 ## 認証と権限
 
@@ -116,13 +116,13 @@ OAuth 方式では、公開 SDK の設定に OAuth アクセストークンと G
 
 | 項目 | 実装 |
 | --- | --- |
-| 認証と送信先 | `X-Goog-Api-Key` を固定の `https://stitch.googleapis.com/mcp` に送ります。リダイレクトは `redirect: "error"` で拒否し、レスポンス内の `downloadUrl` や環境変数で送信先を変更しません。 |
+| 認証と送信先 | V2 生成・取得では `X-Goog-Api-Key` を固定の `https://stitch.googleapis.com/mcp/v2` に送ります。V1 比較用コマンドの送信先は `/mcp` です。リダイレクトは `redirect: "error"` で拒否し、レスポンス内の URL や環境変数で送信先を変更しません。 |
 | 初期化 | `initialize` の後に合意した `MCP-Protocol-Version` を付け、ID を持たない `notifications/initialized` に対する HTTP 202 を確認します。要求バージョンは `2025-06-18` で、サーバーが `2025-03-26` を返した場合も受け付けます。 |
 | セッション | `MCP-Session-Id` が返った場合は以降のリクエストに添付し、終了時は同じ宛先に DELETE を 1 回試みます。HTTP 404 でセッションが失効した場合は終了します。必要に応じて操作者が対象プロジェクトを確認し、新しいセッションで実行します。 |
 | 応答 | JSON と POST に対する SSE を扱い、リクエスト ID が一致する最終応答を待ちます。SSE 上の `ping` には応答します。専用 GET ストリームと切断後の自動再開はこの実行手順の対象外です。 |
-| 成果物 | `get_screen` が返す同じプロジェクト内のファイルリソース名を `download_file` に渡し、HTML 本文と PNG を保存します。サーバーのエラー本文やリクエストヘッダーは出力しません。 |
+| 成果物 | V2 の `canvas_list` で確認した安全な相対パスを `file_get` に渡して HTML を保存します。画像パスが明示されない場合は `partial` にします。サーバーのエラー本文やリクエストヘッダーは出力しません。 |
 
-仕様と実装の照合は完了しています。Stitch の実サーバーで当該プロジェクトとツールが利用できるかは、実接続で確認します。[MCP ライフサイクル](https://modelcontextprotocol.io/specification/2025-06-18/basic/lifecycle) · [HTTP トランスポート](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports) · [MCP Ping](https://modelcontextprotocol.io/specification/2025-06-18/basic/utilities/ping) · [Google Labs の成果物取得手順](https://github.com/google-labs-code/stitch-skills/blob/main/plugins/stitch-design/skills/generate-design/SKILL.md)
+対象プロジェクトでの V2 ツール一覧、生成、HTML 保存はユーザーの実環境で確認済みです。一括実行は未確認です。[MCP ライフサイクル](https://modelcontextprotocol.io/specification/2025-06-18/basic/lifecycle) · [HTTP トランスポート](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports) · [MCP Ping](https://modelcontextprotocol.io/specification/2025-06-18/basic/utilities/ping) · [Google Labs の成果物取得手順](https://github.com/google-labs-code/stitch-skills/blob/main/plugins/stitch-design/skills/generate-design/SKILL.md)
 
 ## OSS 連携時の制約
 
@@ -167,15 +167,17 @@ try {
 
 > Design a modern project showcase gallery for a university developer community. Include project cards, technology tags, search, and category filters. Use refined typography, generous spacing, and a distinctive visual identity.
 
-生成ツールは 1 回呼び、最初の画面を取得します。提供されたファイルを `artifacts/stitch-*/screen.html` と `screen.png` に保存します。HTML とスクリーンショットの提供有無は応答に依存します。生成結果の追加画面、プロトタイプ、デザインシステム、Figma ファイル、HTML が参照する外部素材はこのアダプターの取得対象外です。タイムアウト後もサーバーで処理が続く場合があるため、再実行前に対象プロジェクトを確認してください。[Google Labs の成果物取得手順](https://github.com/google-labs-code/stitch-skills/blob/main/plugins/stitch-design/skills/generate-design/SKILL.md) · [Stitch のその他のエクスポート機能](https://blog.google/innovation-and-ai/models-and-research/google-labs/stitch-updates/)
+V2 の生成ツールは 1 回呼び、生成前後の差分で新規画面が 1 件に絞れた場合に取得します。成果物は `artifacts/stitch-v2-*/` に保存します。候補が複数の場合は選択せず終了します。HTML が参照する外部素材は取得対象外です。タイムアウト後もサーバーで処理が続く場合があるため、再送せず対象プロジェクトを確認してください。[Google Labs の成果物取得手順](https://github.com/google-labs-code/stitch-skills/blob/main/plugins/stitch-design/skills/generate-design/SKILL.md) · [Stitch のその他のエクスポート機能](https://blog.google/innovation-and-ai/models-and-research/google-labs/stitch-updates/)
 
-v1 系のツールが利用できないプロジェクトは今回のアダプターの対象外です。Google Labs の手順にある v2 の `conversation_send_message`、`canvas_list`、`file_get` が別経路の候補です。[Google Labs の MCP 世代別手順](https://github.com/google-labs-code/stitch-skills/blob/main/plugins/stitch-design/skills/generate-design/SKILL.md)
+現在の V2 経路は `conversation_send_message`、`canvas_list`、`file_get` を使います。[Google Labs の MCP 世代別手順](https://github.com/google-labs-code/stitch-skills/blob/main/plugins/stitch-design/skills/generate-design/SKILL.md)
 
-## 読み取りに成功して生成が失敗した場合
+## V1 の調査経緯と読み取り診断
+
+この節の `--check` と `--list-tools` は `/mcp` の V1 比較用です。現在の V2 生成は `--confirm-free`、V2 のスキーマ確認は `--list-tools-v2` を使用します。
 
 `--check` が成功すると、`get_project` で対象プロジェクトを読み取れたことが分かります。報告された旧 CLI の `The Stitch request failed.` だけでは、失敗した工程や原因は特定できません。
 
-公開 SDK の生成コードは `tools/call` で `generate_screen_from_text` を呼びます。入力は数値 ID を文字列にした `projectId` と `prompt` が必須、`deviceType` と `modelId` は任意です。現行実装は必須 2 項目と `deviceType: "DESKTOP"` を渡します。実際に使えるツールと入力スキーマは、対象アカウントの接続先が返す `tools/list` で確認します。[SDK の生成コード](https://github.com/google-labs-code/stitch-sdk/blob/main/packages/sdk/generated/src/project.ts#L145-L157) · [SDK のツール定義](https://github.com/google-labs-code/stitch-sdk/blob/main/packages/sdk/README.md#toolmap) · [MCP Tools 仕様](https://modelcontextprotocol.io/specification/2025-06-18/server/tools)
+V1 調査時の SDK の生成コードは `generate_screen_from_text` を呼び、V1 実装は `projectId`、`prompt` と `deviceType: "DESKTOP"` を渡します。現在の V2 経路は `conversation_send_message` を使用します。[SDK の生成コード](https://github.com/google-labs-code/stitch-sdk/blob/main/packages/sdk/generated/src/project.ts#L145-L157) · [MCP Tools 仕様](https://modelcontextprotocol.io/specification/2025-06-18/server/tools)
 
 ビルド後、PowerShell でキーとプロジェクト ID を設定した状態で次を実行します。この 2 コマンドは生成を行いません。
 
@@ -190,9 +192,9 @@ if ($LASTEXITCODE -ne 0) { throw 'Stitch project access check failed.' }
 
 2026-12-10 の追加調査では、実環境ログで HTTP 200 の MCP ツールエラーが `design-generate` に出ていることを確認しました。結果解析や成果物取得に達する前の失敗です。従来は `structuredContent ?? content` の片方だけを分類に使い、分類できない場合は共通の `REQUEST` で終了していました。現在は両方のチャネルから、既知の `serviceStatus`、数値の `serviceCode`、定型の `reason` を抽出します。たとえばプロジェクト種別について明示的なエラーがあれば `PROJECT_TYPE_INCOMPATIBLE`、情報が不足すれば `UNCLASSIFIED_REMOTE_ERROR` と表示します。本文や自由記述は診断に含めません。
 
-`--check` は `get_project` が返した既知の `projectType` を表示します。`--list-tools` の `requestComparison` は、公開された必須引数、既知の型、`DESKTOP` の許容値を現行リクエストと照合します。`basic-match` はこれらの基本条件が一致したことを示し、複合スキーマなどで判断できない場合は `indeterminate` を返します。対象プロジェクトの実際の `projectType` と対象アカウントのツール定義は未取得です。
+`--check` は `get_project` が返した既知の `projectType` を表示します。`--list-tools` の `requestComparison` は V1 のリクエストと照合します。対象プロジェクトはユーザーの実環境で `DESIGN_V2` と確認され、V2 のツール一覧も取得済みです。
 
-Google Labs の手順では、V1 は `/mcp/v1` の `generate_screen_from_text` と `download_file`、V2 は `/mcp/v2` の `conversation_send_message` と `canvas_list`／`file_get` を使います。V2 の操作は旧式の非 `DESIGN_V2` プロジェクトで拒否される場合があります。`DESIGN_V2` の種別だけから今回の V1 生成エラーの原因を確定することはできません。現行ハーネスが接続する既定の `/mcp` で公開されているツールと、プロジェクト種別を確認してください。[Google Labs の V1/V2 手順](https://github.com/google-labs-code/stitch-skills/blob/main/plugins/stitch-design/skills/generate-design/SKILL.md) · [SDK のプロジェクト応答型](https://github.com/google-labs-code/stitch-sdk/blob/main/packages/sdk/generated/src/responses.generated.ts#L66-L95)
+Google Labs の手順では、V1 は `/mcp/v1` の `generate_screen_from_text` と `download_file`、V2 は `/mcp/v2` の `conversation_send_message` と `canvas_list`／`file_get` を使います。V2 の操作は旧式の非 `DESIGN_V2` プロジェクトで拒否される場合があります。`DESIGN_V2` の種別だけから今回の V1 生成エラーの原因を確定することはできません。[Google Labs の V1/V2 手順](https://github.com/google-labs-code/stitch-skills/blob/main/plugins/stitch-design/skills/generate-design/SKILL.md)
 
 次に生成が許可された機会に限り、`pnpm run stitch:spike --confirm-free` を 1 回実行します。診断は JSON 1 行ずつ標準エラーへ出力され、初期化、プロジェクト取得、生成、結果解析、画面取得、HTML 取得、画像取得、保存を `stage` で区別します。成果物が片方だけ提供された場合、もう一方は `skipped` と表示します。失敗行には判明した分類 `kind`、HTTP ステータス `httpStatus`、JSON-RPC の数値コード `rpcCode`、処理時間 `elapsedMs`、取得できた場合は定型の分類 `reason` が含まれます。API キー、ヘッダー、プロンプト、プロジェクト ID、応答本文、サーバーの自由記述は出力しません。
 
@@ -200,7 +202,7 @@ Google Labs の手順では、V1 は `/mcp/v1` の `generate_screen_from_text` �
 
 ## 公式 SDK による読み取り比較
 
-Node.js 24 でビルドし、検証用 SDK を無視対象の `node_modules/.stitch-sdk-probe` へ分離して導入します。2026-12-10 に確認した npm の安定版は `0.3.5` です。この環境から npm レジストリに接続できず、この版を使った実接続は未確認です。[npm のバージョン情報](https://www.npmjs.com/package/%40google/stitch-sdk?activeTab=versions)
+Node.js 24 でビルドし、検証用 SDK を無視対象の `node_modules/.stitch-sdk-probe` へ分離して導入します。ユーザーは Windows で SDK 0.3.5 の導入と読み込み、V2 のツール一覧取得に成功しています。[npm のバージョン情報](https://www.npmjs.com/package/%40google/stitch-sdk?activeTab=versions)
 
 ```powershell
 $probe = Join-Path (Get-Location) 'node_modules/.stitch-sdk-probe'
@@ -213,7 +215,7 @@ pnpm build
 if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
 ```
 
-同じ PowerShell で既存のマスク入力手順に従って環境変数を設定し、キーを消去する前に実行します。フラグなしが現行クライアントと同じ `/mcp`、`--v1` と `--v2` が世代別の接続先です。SDK プローブはツール一覧と、公開されていれば `get_project` だけを呼び出します。
+同じ PowerShell で既存のマスク入力手順に従って環境変数を設定し、キーを消去する前に実行します。フラグなしは V1 比較用の `/mcp`、`--v1` と `--v2` が世代別の接続先です。SDK プローブはツール一覧と、公開されていれば `get_project` だけを呼び出します。
 
 SDK を導入済みなら、まず `pnpm build` の後に `node dist/tools/stitch-sdk-probe.js --check-sdk` を実行できます。これは認証情報やネットワークを使わず、分離インストール先からの ESM 読み込みと `StitchToolClient` のメソッドを確認します。2026-12-11 に Windows 上の SDK 0.3.5 で、旧 `require.resolve()` が `ERR_PACKAGE_PATH_NOT_EXPORTED` になり、ESM の `import` 条件で解決した file URL なら読み込めることを確認しました。ローカルで失敗した場合は `kind: "local"` と `sdk-resolve`、`sdk-import`、`sdk-exports` または `sdk-init` を表示します。
 
@@ -228,7 +230,7 @@ node dist/tools/stitch-sdk-probe.js --v2
 | 観点 | 比較 |
 | --- | --- |
 | 認証・接続先 | API キー方式では双方とも `X-Goog-Api-Key` を使い、既定の比較先は `https://stitch.googleapis.com/mcp` です。SDK には OAuth 方式と SDK 識別ヘッダーもあります。プローブは API キー方式、固定宛先、リダイレクト拒否を適用します。 |
-| 生成引数 | SDK の V1 `Project.generate()` と現行クライアントは `projectId`、`prompt`、`deviceType` を使います。SDK には任意の `modelId` もあります。`--list-tools` の実定義を優先して照合します。 |
+| 生成引数 | SDK の V1 `Project.generate()` と V1 比較実装は `projectId`、`prompt`、`deviceType` を使います。現在の V2 経路は `conversation_send_message` に `projectId` と `text` を渡します。 |
 | エラー | SDK はツールエラーを `StitchError` に変換し、公開ソースではメッセージに応答テキストを含める場合があります。プローブは許可したコードと分類だけを出力します。`retry: false` を指定し、通信側でも同一操作の再送を拒否します。SDK が `listToolsRaw()` を備える場合はそれを使用します。ページの網羅にはページ送りに対応した現行の `--list-tools` を使います。 |
 
 現時点では移行を保留します。SDK には MCP の保守を委ねられる利点があります。V1 の同じエンドポイントと生成ツールへ切り替えるだけで今回のサーバー側エラーが解消する根拠は得ていません。同一アカウントとプロジェクトで読み取りを比較し、別途許可された検証で生成と取得を確認した後に採用を判断します。Google Labs の SDK リポジトリは公式サポート対象外と明記しています。[SDK クライアントの実装](https://github.com/google-labs-code/stitch-sdk/blob/main/packages/sdk/src/client.ts) · [SDK の認証実装](https://github.com/google-labs-code/stitch-sdk/blob/main/packages/sdk/src/auth.ts) · [サポートに関する記載](https://github.com/google-labs-code/stitch-sdk/blob/main/packages/sdk/README.md#disclaimer)
@@ -237,9 +239,10 @@ node dist/tools/stitch-sdk-probe.js --v2
 
 | 項目 | 結果 |
 | --- | --- |
-| Stitch MCP の実接続・生成 | ユーザー報告では `--check` が成功し、旧 CLI の `--confirm-free` が汎用メッセージで失敗。今回の診断修正では外部リクエストを送信していません。実環境での失敗原因と成果物は未確認です。 |
-| テスト | Windows、Node.js 24.22.1 で既存の Vitest 2 件、`node --test test/stitch.node.mjs` の 24 件が成功。SDK の import 条件とパス解決を回帰テストし、導入済みの SDK 0.3.5 でも `--check-sdk` が成功しました。 |
+| Stitch MCP の実接続・生成 | ユーザー報告では V2 生成、既存画面の HTML 保存・表示が成功。旧 V1 生成失敗の原因は未特定。最新コードでの生成から保存までの一括実行と PNG 直接取得は未検証。 |
+| テスト | Windows、Node.js 24.22.1 で Vitest 2 件、`node --test test/stitch.node.mjs` の 39 件が成功。モックの成功は実環境への接続成功を意味しません。 |
 | 構文検査 | `node --check src/providers/stitch.ts` と `node --check src/tools/stitch-spike.ts` は成功。 |
 | プロジェクト全体の検証 | NVM の信頼チェック（`NVM4306`）がこの環境の pnpm 起動を拒否しました。インストール済みの ESLint、TypeScript、Vitest を Node.js から直接起動し、lint、typecheck、test、build に相当する処理を検証しました。 |
+| CI | PR #10 のコミット `127f66d` では Windows・Ubuntu の GitHub Actions が成功。今回の未コミット変更は CI 未実行です。 |
 
-まず `--list-tools` と `--check` の結果を確認します。生成が許可された実行で失敗した場合は、`status: "failed"` の JSON 行と直前の工程から切り分けます。
+V2 のスキーマは `--list-tools-v2` で確認します。生成が許可された実行で失敗した場合は、`status: "failed"` の JSON 行と直前の工程から切り分けます。

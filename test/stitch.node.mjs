@@ -256,6 +256,10 @@ test("V2 resumes an asynchronous result without sending the prompt again or usin
   assert.deepEqual(result.missing, ["image"]);
   assert.equal(await readFile(result.htmlPath, "utf8"), html);
   assert.equal(JSON.parse(await readFile(result.metadataPath, "utf8")).status, "partial");
+  const originalMetadata = await readFile(result.metadataPath, "utf8");
+  await assert.rejects(resumeStitchV2(run, options), (error) => error.code === "SAVE" && error.details.stage === "file-save");
+  assert.equal(await readFile(result.htmlPath, "utf8"), html);
+  assert.equal(await readFile(result.metadataPath, "utf8"), originalMetadata);
   assert.equal(mock.calls.filter((tool) => tool === "conversation_send_message").length, 1);
 });
 
