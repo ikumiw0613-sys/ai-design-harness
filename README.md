@@ -18,6 +18,8 @@ pnpm run cli --version
 
 ビルド済み CLI は `node dist/cli.js --help` でも起動できます。リポジトリ外から起動する場合は、`dist/cli.js` の絶対パスを引用符で囲んで Node.js に渡してください。
 
+比較実験用の独立した React アプリは [Creative Gallery](examples/gallery/README.md) にあります。起動・テスト手順と比較用の表示条件は同ディレクトリの README を参照してください。
+
 ## 開発時の検証
 
 ```sh

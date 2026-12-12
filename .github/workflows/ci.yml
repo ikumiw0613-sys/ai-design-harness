@@ -21,9 +21,12 @@ jobs:
           node-version: 24
       - uses: pnpm/action-setup@v6
       - run: pnpm install --frozen-lockfile
+      - run: pnpm --dir examples/gallery install --frozen-lockfile
       - run: pnpm lint
       - run: pnpm typecheck
       - run: pnpm test
       - run: pnpm build
+      - run: pnpm --dir examples/gallery test
+      - run: pnpm --dir examples/gallery build
       - run: pnpm run cli --help
       - run: pnpm run cli --version
