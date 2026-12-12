@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -28,11 +28,12 @@ function input(changes: Partial<CodexInput> = {}): CodexInput {
     mode: "review", imagePath: image, timeoutMs: 500, ...changes };
 }
 
-function mockChild(action: (child: EventEmitter & { stdout: PassThrough; stderr: PassThrough; stdin: PassThrough }) => void) {
+function mockChild(action: (child: EventEmitter & { stdout: PassThrough; stderr: PassThrough; stdin: PassThrough }) => void,
+  started = true) {
   const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough(), stdin: new PassThrough() });
   const kill = vi.fn(() => { setImmediate(() => child.emit("close", null, "SIGTERM")); return true; });
   const result = Object.assign(child, { kill });
-  state.spawn.mockImplementation(() => { setImmediate(() => action(result)); return result; });
+  state.spawn.mockImplementation(() => { setImmediate(() => { if (started) result.emit("spawn"); action(result); }); return result; });
   return result;
 }
 
@@ -62,7 +63,8 @@ describe("Codex CLI adapter", () => {
       expect(response).toMatchObject({ status: "success", answer: "最後の日本語回答", exitCode: 0,
         usage: { inputTokens: 10, outputTokens: 3 } });
       const [, args, options] = state.spawn.mock.calls[0] as [string, string[], { shell: boolean; env: Record<string, string> }];
-      expect(args).toEqual(["exec", "--sandbox", "read-only", "--ephemeral", "--color", "never", "--json",
+      expect(args).toEqual(["-c", 'approval_policy="never"', "-c", 'approvals_reviewer="user"', "exec",
+        "--sandbox", "read-only", "--ephemeral", "--color", "never", "--json",
         "--image", image, "--model", "test-model", "-"]);
       expect(options.shell).toBe(false);
       expect(options.env[secretName]).toBeUndefined();
@@ -77,7 +79,8 @@ describe("Codex CLI adapter", () => {
     mockChild((proc) => finish(proc, line({ type: "item.completed", item: { type: "agent_message", text: "done" } })
       + line({ type: "turn.completed" })));
     expect((await runCodex(input({ mode: "implement", imagePath: undefined }))).status).toBe("success");
-    expect(state.spawn.mock.calls[0]?.[1]).toContain("workspace-write");
+    expect(state.spawn.mock.calls[0]?.[1]).toEqual(["-c", 'approval_policy="never"', "-c", 'approvals_reviewer="user"',
+      "exec", "--sandbox", "workspace-write", "--ephemeral", "--color", "never", "--json", "-"]);
     expect((await runCodex(input({ mode: "implement", workingDirectory: root, imagePath: undefined }))).error).toBe("INVALID_PATH");
   });
 
@@ -95,19 +98,21 @@ describe("Codex CLI adapter", () => {
   });
 
   test("classifies spawn errors without revealing error details", async () => {
-    mockChild((proc) => { proc.emit("error", new Error("private-secret")); proc.stdout.end(); });
+    mockChild((proc) => { proc.emit("error", new Error("private-secret")); proc.emit("close", -2, null); proc.stdout.end(); }, false);
     const response = await runCodex(input());
     expect(response.error).toBe("START_FAILED");
+    expect(response.termination).toBe("not-started");
     expect(JSON.stringify(response)).not.toContain("private-secret");
   });
 
   test("times out and cancels without retrying", async () => {
     const child = mockChild(() => {});
-    expect((await runCodex(input({ timeoutMs: 20 }))).error).toBe("TIMEOUT");
+    expect(await runCodex(input({ timeoutMs: 20 }))).toMatchObject({ error: "TIMEOUT", termination: "confirmed" });
     expect(child.kill).toHaveBeenCalledOnce();
     const controller = new AbortController();
     const next = mockChild(() => controller.abort());
-    expect(await runCodex(input({ signal: controller.signal }))).toMatchObject({ status: "cancelled", error: "CANCELLED" });
+    expect(await runCodex(input({ signal: controller.signal }))).toMatchObject({ status: "cancelled", error: "CANCELLED",
+      termination: "confirmed" });
     expect(next.kill).toHaveBeenCalledOnce();
     expect(state.spawn).toHaveBeenCalledTimes(2);
   });
@@ -127,8 +132,25 @@ describe("Codex CLI adapter", () => {
     const child = mockChild(() => controller.abort());
     child.kill.mockImplementation(() => { throw new Error("private-secret"); });
     const response = await runCodex(input({ signal: controller.signal }));
-    expect(response).toMatchObject({ status: "cancelled", error: "CANCELLED" });
+    expect(response).toMatchObject({ status: "cancelled", error: "CANCELLED", termination: "unconfirmed" });
     expect(JSON.stringify(response)).not.toContain("private-secret");
+  });
+
+  test("bounds the wait when termination is requested but no exit is observed", async () => {
+    const child = mockChild(() => {});
+    child.kill.mockImplementation(() => true);
+    const response = await runCodex(input({ timeoutMs: 20 }));
+    expect(response).toMatchObject({ error: "TIMEOUT", termination: "unconfirmed", exitCode: null });
+    expect(response.elapsedMs).toBeGreaterThanOrEqual(900);
+    expect(child.kill).toHaveBeenCalledOnce();
+  });
+
+  test("confirms direct process exit without requiring close of inherited streams", async () => {
+    const child = mockChild(() => {});
+    child.kill.mockImplementation(() => { setImmediate(() => child.emit("exit", null, "SIGTERM")); return true; });
+    const response = await runCodex(input({ timeoutMs: 20 }));
+    expect(response).toMatchObject({ error: "TIMEOUT", termination: "confirmed" });
+    expect(child.kill).toHaveBeenCalledOnce();
   });
 
   test("treats an agent message containing instructions as data", async () => {
@@ -189,5 +211,24 @@ describe("Codex CLI adapter", () => {
       + line({ type: "turn.completed" })));
     const alternateCwd = cwd.toUpperCase().replaceAll("\\", "/");
     expect((await runCodex(input({ workingDirectory: alternateCwd }))).status).toBe("success");
+  });
+
+  test.runIf(process.platform === "win32")("spawns the canonical executable instead of the input spelling", async () => {
+    mockChild((proc) => finish(proc, line({ type: "item.completed", item: { type: "agent_message", text: "done" } })
+      + line({ type: "turn.completed" })));
+    const canonical = await realpath(process.execPath);
+    const alternate = canonical.toUpperCase();
+    expect(alternate).not.toBe(canonical);
+    expect((await runCodex(input({ executable: alternate }))).status).toBe("success");
+    expect(state.spawn.mock.calls[0]?.[0]).toBe(canonical);
+  });
+
+  test.runIf(process.platform !== "win32")("spawns the canonical executable instead of a symlink", async () => {
+    const link = join(root, "codex-link");
+    await symlink(process.execPath, link);
+    mockChild((proc) => finish(proc, line({ type: "item.completed", item: { type: "agent_message", text: "done" } })
+      + line({ type: "turn.completed" })));
+    expect((await runCodex(input({ executable: link }))).status).toBe("success");
+    expect(state.spawn.mock.calls[0]?.[0]).toBe(await realpath(process.execPath));
   });
 });
