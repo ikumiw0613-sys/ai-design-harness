@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { readRun, transition } from "../src/pipeline/records.js";
+import { ownAsset } from "./asset-review.js";
 import { prepareRun } from "../src/pipeline/stage.js";
 import { extractDesignTokens } from "../src/pipeline/tokens.js";
 import { validateRun } from "../src/pipeline/validate.js";
@@ -40,6 +41,7 @@ beforeAll(async () => {
   }));
   await extractDesignTokens(design);
   const prepared = await prepareRun({ root: template, target: "gallery", designDirectory: "artifacts/test",
+    assetReviews: [ownAsset("html", hash(html))],
     acceptedTokenReport: hash(readFileSync(join(design, "tokens.json"), "utf8")), request: "Gallery" });
   if (prepared.status !== "prepared") throw new Error("fixture failed");
   runId = prepared.runId;

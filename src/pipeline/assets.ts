@@ -2,10 +2,33 @@ import { createHash } from "node:crypto";
 import { lstat, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { StitchError, withScreenAssets } from "../providers/stitch.js";
-import { Asset, AssetManifest, DesignBundle, ProjectPath } from "./schema.js";
+import { Asset, AssetManifest, type AssetReview, DesignBundle, ProjectPath } from "./schema.js";
 
 type Reason = NonNullable<Asset["reason"]>;
 const hash = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+
+export function conditionsKnown(asset: Asset, review: AssetReview) {
+  if (asset.status !== "downloaded" || asset.terms.localUse === "prohibited"
+    || review.id !== asset.id || review.sha256 !== asset.sha256 || review.origin === "unknown"
+    || review.license === "prohibited") return false;
+  if (review.origin === "own") return review.thirdParty === "none" && review.termsStatus === "not-applicable";
+  if (review.termsStatus !== "reviewed" || !review.termsRef) return false;
+  if (review.origin === "ai") {
+    if (!review.generator || review.thirdParty === "unknown") return false;
+    if (review.thirdParty === "none") return true;
+  }
+  return review.thirdParty === "present" && review.license === "verified";
+}
+
+export function mayUse(asset: Asset, review: AssetReview) {
+  return conditionsKnown(asset, review) && review.localUse === "allowed" && review.externalAI === "allowed";
+}
+
+export function replaceable(a: Asset) {
+  return a.kind === "image" && !!a.sourcePath && (a.status === "downloaded"
+    || (a.status === "unavailable" && a.reason === "UNSUPPORTED")
+    || (a.status === "failed" && a.reason === "REQUEST"));
+}
 
 // Resolve on the virtual project tree. Reject escapes before any normalization.
 export function resolveAssetPath(source: string, ref: string) {
@@ -232,7 +255,7 @@ export async function collectAssets(
   const manifest = AssetManifest.parse({ ...bundle, assets: [...bundle.assets, ...found.assets], stopReason: stop });
   if (await realpath(dir) !== dir) throw new Error("INVALID_DIRECTORY");
   await writeFile(join(dir, "asset-manifest.json"), JSON.stringify(manifest, null, 2) + "\n", { flag: "wx", mode: 0o600 });
-  const failed = stop || manifest.assets.some(a => a.required && a.status !== "downloaded");
+  const failed = stop || manifest.assets.some(a => a.required && a.status !== "downloaded" && !replaceable(a));
   const review = manifest.assets.some(a => a.needsDecision || a.status !== "downloaded");
   return { manifest, status: failed ? "failed" : review ? "needs-review" : "complete" } as const;
 }

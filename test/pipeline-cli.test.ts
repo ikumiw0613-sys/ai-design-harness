@@ -1,8 +1,10 @@
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { verifyInputs } from "../src/pipeline/stage.js";
 import { runCli } from "../src/cli.js";
 import { runCodex } from "../src/providers/codex.js";
 import { createRun, readRun, recordStep, transition } from "../src/pipeline/records.js";
@@ -18,9 +20,13 @@ const generate = [...command, "--prompt", "Design a gallery"];
 const reuse = [...command, "--screen-id", "one"];
 const node = { id: "one", sourceType: "SCREEN", sourceUri: "screens/one/index.html" };
 let base: string, root: string, runs: string, flags: string[], controller: AbortController;
-let visible: boolean, pending: boolean, missing: boolean, deny: string, calls: string[];
+let visible: boolean, pending: boolean, missing: boolean, screenshot: boolean, deny: string, calls: string[];
 const print = vi.fn();
 const ask = vi.fn(async (text: string) => {
+  if (text.startsWith("【出所】")) return "ai all";
+  if (text.startsWith("【AI生成】")) return "ExampleAI Terms-v1 none";
+  if (text.startsWith("【利用条件】")) return "both";
+  if (text.startsWith("【今回の採否】")) return deny === "use" ? "cancel" : "use";
   const word = text.includes("exact ID") ? "one" : text.match(/\[([a-z]+)\] $/)?.[1];
   return word === deny || !word ? "no" : word;
 });
@@ -41,12 +47,16 @@ const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
   calls.push(params.name);
   switch (params.name) {
     case "project_list": return reply({ structuredContent: { projects: [{ projectId: "123" }] } });
-    case "canvas_list": return reply({ structuredContent: { canvasNodes: visible ? [node] : [] } });
+    case "canvas_list": return reply({ structuredContent: {
+      canvasNodes: visible ? [screenshot ? { ...node, screenshotUri: "screens/one/view.png" } : node] : [],
+    } });
     case "conversation_send_message":
       visible = !pending;
       return reply({ structuredContent: { accepted: true } });
     case "file_get": {
       const path = params.arguments.paths[0];
+      if (path === "screens/one/view.png") return reply({ structuredContent: { fileEntries: [{ path, mimeType: "image/png",
+        content: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg==" }] } });
       const config = path === "theme/tailwind.config.js";
       const content = config ? "module.exports={theme:{colors:{accent:'#123'}}}" :
         '<html><script src="../../theme/tailwind.config.js"></script>' +
@@ -82,7 +92,7 @@ beforeEach(() => {
   flags = ["--model", "gpt-6.3-astra", "--codex-executable", fake("codex"),
     "--docker-executable", fake("docker"), "--image-id", "sha256:" + "a".repeat(64)];
   visible = true;
-  pending = missing = false;
+  pending = missing = screenshot = false;
   deny = "";
   calls = [];
   controller = new AbortController();
@@ -149,7 +159,7 @@ it("dry-run, invalid flags and noninteractive requests have no external effects"
   expect(existsSync(join(root, "artifacts"))).toBe(false);
 });
 
-it.each(["generate", "one", "yes", "verified", "implement"])("stops on refused %s confirmation", async word => {
+it.each(["generate", "one", "yes", "use", "implement"])("stops on refused %s confirmation", async word => {
   visible = false;
   deny = word;
   expect(await invoke([...generate, ...flags])).not.toBe(0);
@@ -225,5 +235,125 @@ it("cancels without generating and classifies dead owners without restarting", a
   } finally { kill.mockRestore(); }
   expect(await invoke(["implement", "--run", runId, ...flags])).not.toBe(0);
   expect(fetchMock).not.toHaveBeenCalled();
+  expect(codex).not.toHaveBeenCalled();
+});
+
+it("reviews an AI group once without inferring an individual license or redistribution rights", async () => {
+  expect(await invoke([...reuse, "--prepare-only"])).toBe(0);
+  for (const title of ["出所", "AI生成", "利用条件", "今回の採否"]) {
+    expect(ask.mock.calls.filter(([text]) => text.startsWith("【" + title + "】"))).toHaveLength(1);
+  }
+  expect(ask.mock.calls[0][0]).toMatch(/html[\s\S]*asset-1/);
+  const data = verifyInputs(root, last().runId);
+  expect(data.verifiedLocalUse).toEqual([]);
+  expect(data.assetReviews).toHaveLength(2);
+  for (const review of data.assetReviews!) expect(review).toMatchObject({
+    origin: "ai", generator: "ExampleAI", termsRef: "Terms-v1", thirdParty: "none", termsStatus: "reviewed",
+    purpose: "local-gallery-implementation", license: "unknown", localUse: "allowed", externalAI: "allowed", decision: "use",
+  });
+  const assets = JSON.parse(readFileSync(join(runs, last().runId, "design/asset-manifest.json"), "utf8")).assets;
+  for (const a of assets) expect(a.terms).toEqual({ localUse: "unknown", redistribution: "unknown" });
+});
+
+it.each([
+  ["unknown all"], ["ai all", "ExampleAI unknown none"], ["ai all", "ExampleAI Terms unknown"],
+  ["own all", "local"], ["own all", "denied"], ["own all", "unknown"], ["own all", "both", "exclude"],
+  ["third all"], ["external all"], ["third html", "contract", "unknown"], ["ai all", "ExampleAI Terms present"],
+])("blocks unresolved, refused and improperly grouped inputs (%s)", async (...answers) => {
+  for (const answer of answers) ask.mockResolvedValueOnce(answer);
+  expect(await invoke([...reuse, ...flags])).not.toBe(0);
+  expect(spawn).not.toHaveBeenCalled();
+  expect(codex).not.toHaveBeenCalled();
+});
+
+it("confirms third-party rights separately from adoption and continuation", async () => {
+  for (const answer of ["third html", "contract-v2", "verified", "both", "use", "own asset-1", "both", "use"]) {
+    ask.mockResolvedValueOnce(answer);
+  }
+  expect(await invoke([...reuse, "--prepare-only"])).toBe(0);
+  const data = verifyInputs(root, last().runId);
+  expect(data.assetReviews).toMatchObject([
+    { origin: "third", license: "verified", decision: "use" }, { origin: "own", license: "unknown", decision: "use" },
+  ]);
+  expect(ask.mock.calls.filter(([text]) => text.includes("【個別許諾】"))).toHaveLength(1);
+  expect(data.acceptedMissing).toEqual(["screenshot"]);
+});
+
+it.each(["replace 1", "cancel", "replace 2"])("requires an existing approved image for a missing requirement: %s", async answer => {
+  missing = true;
+  mkdirSync(join(root, "gallery/public/artworks"), { recursive: true });
+  writeFileSync(join(root, "gallery/public/artworks/local.svg"), "<svg/>");
+  for (const reply of ["own all", "both", "use", answer]) ask.mockResolvedValueOnce(reply);
+  const result = await invoke([...reuse, "--prepare-only"]);
+  expect(ask.mock.calls[3][0]).toContain("public/artworks/local.svg");
+  if (answer === "replace 1") {
+    expect(result).toBe(0);
+    expect(verifyInputs(root, last().runId).substitutions).toEqual({ "asset-2": "public/artworks/local.svg" });
+    expect(readFileSync(join(runs, last().runId, "prompt.txt"), "utf8")).toContain("app/public/artworks/local.svg");
+  } else expect(result).toBe(130);
+  expect(codex).not.toHaveBeenCalled();
+});
+
+it("records elapsed events silently during input and resumes printing on return", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  try {
+    ask.mockImplementationOnce(async () => {
+      vi.advanceTimersByTime(60_000);
+      expect(print.mock.calls.some(([row]) => row.event === "elapsed")).toBe(false);
+      return "own all";
+    });
+    spawn.mockImplementationOnce(() => {
+      vi.advanceTimersByTime(30_000);
+      return fakeDocker();
+    });
+    expect(await invoke([...reuse, ...flags])).toBe(0);
+    const steps = readRun(runs, last().runId).steps;
+    expect(steps.filter(s => s.step === "review" && s.event === "elapsed")).toHaveLength(2);
+    expect(print).toHaveBeenCalledWith(expect.objectContaining({ step: "preflight", event: "elapsed" }));
+  } finally { vi.useRealTimers(); }
+});
+
+it("reads a legacy prepared run without upgrading local approval to external permission or changing its history", async () => {
+  expect(await invoke([...reuse, "--prepare-only"])).toBe(0);
+  const id = last().runId;
+  const path = join(runs, id, "input-manifest.json");
+  const progress = join(runs, id, "progress.jsonl");
+  const hash = (bytes: string) => createHash("sha256").update(bytes).digest("hex");
+  const original = readFileSync(path, "utf8");
+  const data = JSON.parse(original);
+  data.verifiedLocalUse = data.assetReviews.map((r: { sha256: string }) => r.sha256);
+  delete data.assetReviews;
+  delete data.substitutions;
+  const legacy = JSON.stringify(data);
+  const history = readFileSync(progress, "utf8").replace(hash(original), hash(legacy));
+  writeFileSync(path, legacy);
+  writeFileSync(progress, history);
+  expect(await invoke(["status", "--run", id])).toBe(0);
+  expect(await invoke(["implement", "--run", id, ...flags])).toBe(2);
+  expect(last().error).toBe("ASSET_REVIEW_REQUIRED");
+  expect(readFileSync(path, "utf8")).toBe(legacy);
+  expect(readFileSync(progress, "utf8")).toBe(history);
+  expect(codex).not.toHaveBeenCalled();
+});
+
+it("keeps unknown AI terms unknown when continuing without a downloaded screenshot", async () => {
+  screenshot = true;
+  for (const reply of ["ai screenshot", "ExampleAI unknown none", "own all", "both", "use"]) ask.mockResolvedValueOnce(reply);
+  expect(await invoke([...reuse, "--prepare-only"])).toBe(0);
+  const data = verifyInputs(root, last().runId);
+  expect(data.assetReviews?.[0]).toMatchObject({ id: "screenshot", origin: "ai", termsStatus: "unknown",
+    license: "unknown", externalAI: "unknown", decision: "exclude" });
+  expect(data.acceptedMissing).toEqual(["screenshot"]);
+  expect(data.files.some(f => f.path.endsWith("screen.png"))).toBe(false);
+  expect(last()).toMatchObject({ downloadedAssets: 2, missingAssets: 1 });
+});
+
+it("stops if an omitted image could still be visible in the screenshot", async () => {
+  screenshot = missing = true;
+  mkdirSync(join(root, "gallery/public/artworks"), { recursive: true });
+  writeFileSync(join(root, "gallery/public/artworks/local.svg"), "<svg/>");
+  deny = "clear";
+  expect(await invoke([...reuse, ...flags])).toBe(130);
+  expect(ask.mock.calls.at(-1)?.[0]).toContain("【画面の確認】");
   expect(codex).not.toHaveBeenCalled();
 });

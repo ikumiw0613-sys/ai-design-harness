@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { runCodex, type CodexResult } from "../src/providers/codex.js";
 import { implementRun } from "../src/pipeline/implement.js";
+import { ownAsset } from "./asset-review.js";
 import { prepareRun } from "../src/pipeline/stage.js";
 import { extractDesignTokens } from "../src/pipeline/tokens.js";
 import { readRun } from "../src/pipeline/records.js";
@@ -53,7 +54,8 @@ async function fixture(image = false) {
   }));
   await extractDesignTokens(dir);
   const run = await prepareRun({ root, target: "gallery", designDirectory: "artifacts/current", request: "gallery",
-    acceptedMissing: ["preview"], verifiedLocalUse: [hash(html), hash(png)],
+    acceptedMissing: ["preview"],
+    assetReviews: [ownAsset("html", hash(html)), ...(image ? [ownAsset("preview", hash(png))] : [])],
     acceptedTokenReport: hash(readFileSync(join(dir, "tokens.json"))) });
   if (run.status !== "prepared") throw new Error("fixture failed");
   const input = { root, runId: run.runId, model: "gpt-6.3-astra", timeoutMs: 900000,
@@ -154,7 +156,8 @@ it("rejects a prepared record with unresolved local use", async () => {
   // Model an older producer that committed an incomplete decision set.
   const path = join(dir, "input-manifest.json");
   const data = JSON.parse(readFileSync(path, "utf8"));
-  data.verifiedLocalUse = [];
+  data.verifiedLocalUse = data.assetReviews.map((r: { sha256: string }) => r.sha256);
+  delete data.assetReviews;
   const bytes = JSON.stringify(data);
   const progress = join(dir, "progress.jsonl");
   writeFileSync(progress, readFileSync(progress, "utf8").replace(hash(readFileSync(path)), hash(bytes)));

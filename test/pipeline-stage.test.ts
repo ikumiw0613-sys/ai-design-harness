@@ -5,7 +5,8 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
-import { prepareRun, verifyInputs } from "../src/pipeline/stage.js";
+import { ownAsset } from "./asset-review.js";
+import { implementationInputs, prepareRun, verifyInputs } from "../src/pipeline/stage.js";
 import { readRun } from "../src/pipeline/records.js";
 import { extractDesignTokens } from "../src/pipeline/tokens.js";
 
@@ -28,7 +29,7 @@ const manifest = {
 let root: string, design: string, app: string;
 function input() {
   return { root, target: "gallery", designDirectory: "artifacts/current", request: "作品の魅力を伝える",
-    acceptedMissing: ["screenshot"], verifiedLocalUse: [sha(html), sha(config)] };
+    acceptedMissing: ["screenshot"], assetReviews: [ownAsset("html", sha(html)), ownAsset("config", sha(config))] };
 }
 function update(data: unknown) {
   writeFileSync(join(design, "asset-manifest.json"), JSON.stringify(data));
@@ -143,7 +144,7 @@ it("keeps previous files and records the failing phase without changing the expe
 });
 
 it("blocks missing requirements, prohibited usage, unresolved terms and optional warnings", async () => {
-  expect(await prepareRun({ ...input(), verifiedLocalUse: [] })).toMatchObject({ error: { code: "TERMS" } });
+  expect(await prepareRun({ ...input(), assetReviews: [] })).toMatchObject({ error: { code: "TERMS" } });
   expect(await prepareRun({ ...input(), acceptedMissing: [] })).toMatchObject({ error: { code: "CONFIRMATION_REQUIRED" } });
   const data = structuredClone(manifest);
   data.assets[2].required = true;
@@ -171,7 +172,46 @@ it("binds partial extraction approval to the exact token report", async () => {
   const path = join(design, "tokens.json");
   rmSync(path);
   expect((await extractDesignTokens(design)).status).toBe("partial");
-  const args = { ...input(), verifiedLocalUse: [sha(html), sha(text)] };
+  const args = { ...input(), assetReviews: [ownAsset("html", sha(html)), ownAsset("config", sha(text))] };
   expect(await prepareRun(args)).toMatchObject({ error: { code: "CONFIRMATION_REQUIRED" } });
   expect((await prepareRun({ ...args, acceptedTokenReport: sha(readFileSync(path, "utf8")) })).status).toBe("prepared");
+});
+
+it.each(["unknown", "prohibited"] as const)("excludes an optional download with external AI permission %s", async externalAI => {
+  const content = "excluded picture";
+  const picture = { ...required, id: "photo", required: false, kind: "image", sourcePath: "photos/a.jpg",
+    localPath: "assets/photo.jpg", sizeBytes: content.length, sha256: sha(content), width: 1, height: 1, mimeType: "image/jpeg" };
+  update({ ...manifest, assets: [...manifest.assets, picture] });
+  writeFileSync(join(design, picture.localPath), content);
+  const args = input();
+  args.acceptedMissing.push("photo");
+  args.assetReviews.push({ ...ownAsset("photo", sha(content)), externalAI });
+  expect(await prepareRun(args)).toMatchObject({ error: { code: "TERMS" } });
+  args.assetReviews[2].decision = "exclude";
+  const prepared = await prepareRun(args);
+  expect(prepared.status).toBe("prepared");
+  const reference = join(prepared.directory, "work/reference");
+  expect(existsSync(join(reference, picture.localPath))).toBe(false);
+  expect(readFileSync(join(reference, "asset-manifest.json"), "utf8")).not.toContain(picture.localPath);
+  const anchor = readRun(join(root, "runs/codex"), prepared.runId).events.at(-1)!.inputManifestSha256!;
+  const plan = implementationInputs(root, prepared.runId, anchor);
+  expect(plan).toMatchObject({ downloadedAssets: 2, missingAssets: 2 });
+  expect(plan.prompt).toContain("photo | design | missing: TERMS");
+  expect(plan.prompt).not.toContain(picture.localPath);
+});
+
+it("rejects a substituted path outside the protected Gallery inventory", async () => {
+  const photo = { ...required, id: "missing", kind: "image", sourcePath: "missing.webp",
+    status: "unavailable", reason: "UNSUPPORTED" };
+  update({ ...manifest, assets: [...manifest.assets, photo] });
+  for (const path of ["src/App.tsx", "public/artworks/missing.svg", "../other.svg"]) {
+    expect(await prepareRun({ ...input(), substitutions: { missing: path } })).toMatchObject({ error: { code: "ASSET" } });
+  }
+});
+
+it("does not reuse decisions after the source manifest changes", async () => {
+  const { AssetManifest } = await import("../src/pipeline/schema.js");
+  const reviewedManifest = AssetManifest.parse(manifest);
+  update({ ...manifest, screenId: "another" });
+  expect(await prepareRun({ ...input(), reviewedManifest })).toMatchObject({ error: { reason: "HASH" } });
 });

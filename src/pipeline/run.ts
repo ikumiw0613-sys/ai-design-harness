@@ -3,13 +3,14 @@ import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync
 import { basename, isAbsolute, join, relative } from "node:path";
 import { z } from "zod";
 import { acquireScreen } from "./screen.js";
-import { collectAssets } from "./assets.js";
+import { collectAssets, conditionsKnown, mayUse, replaceable } from "./assets.js";
 import { extractDesignTokens } from "./tokens.js";
-import { checkTarget, directory, prepareRun, StageError, validationAssets } from "./stage.js";
+import { checkTarget, directory, prepareRun, replacementCandidates, StageError, validationAssets, verifyInputs } from "./stage.js";
 import { implementRun } from "./implement.js";
 import { preflightValidation, validateRun } from "./validate.js";
 import { createRun, readRun, recordStep, transition } from "./records.js";
-import { DesignBundle, ImplementationOptions, RunId, type AssetManifest, type PhaseError, type PipelineStep } from "./schema.js";
+import { AssetReview, DesignBundle, ImplementationOptions, ReviewLabel, RunId,
+  type Asset, type AssetManifest, type PhaseError, type PipelineStep } from "./schema.js";
 
 export type PipelineIO = {
   root: string;
@@ -108,30 +109,105 @@ class Stop extends Error {
   constructor(public readonly code: PhaseError["code"], public readonly stitchRun?: string) { super(code); }
 }
 
-async function review(manifest: AssetManifest, confirm: (text: string, word?: string) => Promise<void>) {
+type Ask = NonNullable<PipelineIO["ask"]>;
+const label = (a: Asset) => [a.id, a.kind, a.usage, a.sourcePath, a.reason,
+  a.required ? "必須" : a.needsDecision ? "要分類" : "任意", "ローカル許諾=" + a.terms.localUse, "再配布=" + a.terms.redistribution].filter(Boolean).join(" ");
+
+async function reviewGroup(remaining: Asset[], ask: Ask) {
+  const answer = await ask("【出所】同じ出所・条件の素材を選択（HTML・画面内の素材も含む）。Stitch 取得だけでは AI 生成と判定しません。\n"
+    + remaining.map(label).join("\n")
+    + "\nai=自分でAI生成 / own=自作（第三者素材・適用規約なし）/ third=第三者 / external=外部フォント・アイコン / unknown=不明\n"
+    + "区分と対象IDを入力（例 ai all は残り全件、own html,screenshot は指定分）。第三者素材を含む場合・外部は1件ずつ。cancel で中止 > ");
+  const [origin, ids, extra] = answer.split(/\s+/);
+  const list = ids?.split(",") ?? [];
+  const selected = ids === "all" ? remaining : remaining.filter(a => list.includes(a.id));
+  if (extra || !ids || !selected.length || (ids !== "all" && selected.length !== list.length)
+    || !AssetReview.shape.origin.safeParse(origin).success
+    || (["third", "external"].includes(origin) && selected.length !== 1)
+    || selected.some(a => a.terms.localUse !== selected[0].terms.localUse
+      || a.terms.redistribution !== selected[0].terms.redistribution)) throw new Stop("CANCELLED");
+
+  const info = AssetReview.parse({
+    id: selected[0].id, sha256: selected[0].sha256, origin, purpose: "local-gallery-implementation",
+    thirdParty: origin === "own" ? "none" : origin === "ai" || origin === "unknown" ? "unknown" : "present",
+    termsStatus: origin === "own" ? "not-applicable" : "unknown", license: "unknown",
+    localUse: "unknown", externalAI: "unknown", decision: "exclude",
+  });
+  if (origin === "ai") {
+    const details = await ask("【AI生成】生成元 確認した適用規約ID 第三者素材(none/present/unknown)"
+      + " を空白区切りで入力。不明な項目は unknown。IDは英数字・._- のみ、秘密情報は入力しない > ");
+    const [generator, terms, third, rest] = details === "unknown" ? ["unknown", "unknown", "unknown"] : details.split(/\s+/);
+    if (rest || !third || (third === "present" && selected.length !== 1)) throw new Stop("CANCELLED");
+    if (generator !== "unknown") info.generator = ReviewLabel.parse(generator);
+    if (terms !== "unknown") info.termsRef = ReviewLabel.parse(terms);
+    info.thirdParty = AssetReview.shape.thirdParty.parse(third);
+  } else if (info.thirdParty === "present") {
+    const terms = await ask("【個別確認】確認した適用規約・契約のID（英数字・._- のみ、秘密情報不可）。未確認は unknown > ");
+    if (terms !== "unknown") info.termsRef = ReviewLabel.parse(terms);
+  }
+  if (info.termsRef) info.termsStatus = "reviewed";
+  if (info.thirdParty === "present" && info.termsRef) {
+    const license = await ask("【個別許諾】第三者の利用許諾を確認済みなら verified、禁止は prohibited、未確認は unknown > ");
+    info.license = AssetReview.shape.license.parse(license);
+  }
+  if (conditionsKnown(selected[0], info)) {
+    const scope = await ask("【利用条件】" + selected.map(a => a.id).join(", ")
+      + "\n埋め込み素材も含め、Gallery のローカル実装・検証と外部AI（Codex）への提供について確認した条件を入力。再配布は対象外。\n"
+      + "both=両方可能 / local=ローカルのみ可能・提供禁止 / denied=利用禁止 / unknown=未確認 > ");
+    if (!["both", "local", "denied", "unknown"].includes(scope)) throw new Stop("CANCELLED");
+    info.localUse = scope === "denied" ? "prohibited" : scope === "unknown" ? "unknown" : "allowed";
+    info.externalAI = scope === "both" ? "allowed" : scope === "local" ? "prohibited" : "unknown";
+  }
+  const reviews = selected.map(a => ({ ...info, id: a.id, sha256: a.sha256! }));
+  if (reviews.every((r, i) => mayUse(selected[i], r))) {
+    const choice = await ask("【今回の採否】上記の素材を使う場合は use、除外は exclude。ここでは権利の認定・送信は行いません。 > ");
+    if (choice !== "use" && choice !== "exclude") throw new Stop("CANCELLED");
+    for (const r of reviews) r.decision = choice;
+  }
+  return reviews;
+}
+
+async function review(manifest: AssetManifest, ask: Ask, confirm: (text: string, word?: string) => Promise<void>,
+  candidates: string[]) {
   const decisions: Record<string, "required" | "optional"> = Object.create(null);
-  const acceptedMissing: string[] = [], verifiedLocalUse: string[] = [];
-  const terms: string[] = [];
-  for (const a of manifest.assets) {
-    const label = [a.id, a.kind, a.usage, a.sourcePath ?? "", a.reason ?? ""].join(" ");
-    if (a.needsDecision) {
-      await confirm(label + " — confirm classification as optional", "optional");
-      decisions[a.id] = "optional";
-    }
-    if (a.status !== "downloaded") {
-      if (a.required || a.status === "discovered") throw new Stop("ASSET");
-      await confirm(label + " — continue without this optional asset?");
-      acceptedMissing.push(a.id);
-    } else if (a.terms.localUse === "prohibited") throw new Stop("TERMS");
-    else if (a.terms.localUse === "unknown" && a.sha256) {
-      terms.push(label);
-      verifiedLocalUse.push(a.sha256);
-    }
+  const substitutions: Record<string, string> = Object.create(null);
+  const assetReviews: AssetReview[] = [];
+  const undecided = manifest.assets.filter(a => a.needsDecision);
+  if (undecided.length) {
+    await confirm(undecided.map(label).join("\n") + "\n【分類】全件を任意扱いにする場合のみ入力。必須なら中止。", "optional");
+    for (const a of undecided) decisions[a.id] = "optional";
   }
-  if (terms.length) {
-    await confirm(terms.join("\n") + "\nConfirm you independently verified local-use rights for every listed asset. No redistribution.", "verified");
+  let remaining = manifest.assets.filter(a => a.status === "downloaded");
+  while (remaining.length) {
+    const group = await reviewGroup(remaining, ask).catch(error => {
+      if (error instanceof z.ZodError) throw new Stop("CANCELLED");
+      throw error;
+    });
+    const excluded = remaining.filter(a => group.some(r => r.id === a.id && r.decision === "exclude"));
+    for (const a of excluded) {
+      if (a.kind === "html" || a.kind === "design-config" || (a.required && (!replaceable(a) || !candidates.length))) {
+        throw new Stop("TERMS");
+      }
+    }
+    assetReviews.push(...group);
+    remaining = remaining.filter(a => !group.some(r => r.id === a.id));
   }
-  return { decisions, acceptedMissing, verifiedLocalUse };
+  const omitted = manifest.assets.filter(a => !assetReviews.some(r => r.id === a.id && r.decision === "use"));
+  if (omitted.some(a => a.kind === "image") && manifest.assets.some(a => a.kind === "screenshot" && !omitted.includes(a))) {
+    await confirm("【画面の確認】除外・欠損画像がスクリーンショットに写っていない場合のみ入力。不明なら中止し画面も除外してください。", "clear");
+  }
+  for (const a of omitted.filter(a => a.required)) {
+    if (!replaceable(a) || !candidates.length) throw new Stop("ASSET");
+    const answer = await ask("【必須画像の代替】" + label(a) + "\n元画像を除外し既存アプリの画像を使います。利用・外部AI提供可能な候補のみ承認してください。\n"
+      + candidates.map((path, i) => (i + 1) + " " + path).join("\n") + "\n承認は replace 番号（例 replace 1）、中止は cancel > ");
+    const index = /^replace ([1-9]\d*)$/.exec(answer)?.[1];
+    if (!index || !candidates[Number(index) - 1]) throw new Stop("CANCELLED");
+    substitutions[a.id] = candidates[Number(index) - 1];
+  }
+  const optional = omitted.filter(a => !a.required);
+  if (optional.length) await confirm(optional.map(label).join("\n")
+    + "\n【続行のみ】上記の任意素材を個別ファイルとして使わず続行しますか？ HTML内の要素は残ります。利用許諾・再配布の確認にはなりません。");
+  return { decisions, acceptedMissing: optional.map(a => a.id), assetReviews, substitutions, reviewedManifest: manifest };
 }
 
 export async function runPipeline(command: CommandName, raw: unknown, io: PipelineIO) {
@@ -155,7 +231,18 @@ export async function runPipeline(command: CommandName, raw: unknown, io: Pipeli
   }
 
   if (!io.ask) { io.print({ status: "rejected", error: "INTERACTIVE_CONFIRMATION_REQUIRED" }); return 2; }
-  const { ask, signal } = io;
+  const { ask: question, signal } = io;
+  let waiting = false;
+  async function ask(text: string) {
+    check();
+    waiting = true;
+    try {
+      const answer = await question(text);
+      check();
+      if (current === "review" && (!answer || answer === "cancel")) throw new Stop("CANCELLED");
+      return answer;
+    } finally { waiting = false; }
+  }
   const isDesign = args.command === "design-to-code";
   if (isDesign && !process.env.STITCH_API_KEY?.trim()) {
     io.print({ status: "rejected", error: "STITCH_KEY_REQUIRED" });
@@ -168,6 +255,10 @@ export async function runPipeline(command: CommandName, raw: unknown, io: Pipeli
     if (args.command === "implement") {
       id = args.run;
       if (readRun(runs, id).status !== "prepared") throw new Error("RUN_NOT_READY");
+      if (!verifyInputs(root, id).assetReviews) {
+        io.print({ status: "rejected", error: "ASSET_REVIEW_REQUIRED", runId: id });
+        return 2;
+      }
     } else {
       const { input } = args;
       id = createRun(runs, { mode: input.prompt ? "generate" : "reuse", projectId: input.projectId,
@@ -184,7 +275,7 @@ export async function runPipeline(command: CommandName, raw: unknown, io: Pipeli
     if (!current) return;
     const info = { step: current, event, elapsedMs: elapsed(), artifact };
     recordStep(runs, id, info);
-    io.print({ runId: id, ...info });
+    if (!waiting || event !== "elapsed") io.print({ runId: id, ...info });
   }
   function finish() {
     clearInterval(timer);
@@ -249,17 +340,23 @@ export async function runPipeline(command: CommandName, raw: unknown, io: Pipeli
     io.print({ runId: id, downloadedAssets, missingAssets, issues: manifest.assets.filter(a => a.needsDecision || a.status !== "downloaded")
       .map(a => ({ id: a.id, kind: a.kind, required: a.required, reason: a.reason, needsDecision: a.needsDecision })) });
     check();
-    if (collected.status === "failed") throw new Stop("ASSET");
+    const candidates = manifest.assets.some(replaceable) ? replacementCandidates(root, input.target) : [];
+    const missing = manifest.assets.filter(a => a.required && a.status !== "downloaded");
+    if (collected.status === "failed" || (missing.length && !candidates.length)) {
+      io.print({ runId: id, substitution: "unavailable", required: missing.map(a => a.id),
+        message: "取得エラーまたは代替できない必須素材があるため停止します。" });
+      throw new Stop("ASSET");
+    }
     step("tokens");
     const tokens = await extractDesignTokens(screen.directory);
     check();
     if (tokens.status === "failed" && !tokens.warnings.includes("NOT_PROVIDED")) throw new Stop("INTEGRITY");
     step("review");
-    const permissions = await review(manifest, confirm);
+    const permissions = await review(manifest, ask, confirm, candidates);
     let acceptedTokenReport;
     if (tokens.status !== "complete") {
       acceptedTokenReport = sha(readFileSync(join(screen.directory, "tokens.json")));
-      await confirm("Token report " + tokens.status + " (" + tokens.warnings.join(", ") + "). Continue with these limitations?");
+      await confirm("【続行のみ】デザイントークン " + tokens.status + " (" + tokens.warnings.join(", ") + ")。不足した状態で続行しますか？");
     }
     check();
     step("stage");
@@ -282,9 +379,9 @@ export async function runPipeline(command: CommandName, raw: unknown, io: Pipeli
         },
         approve: async plan => {
           step("implementation-confirmation");
-          return await ask("Start Codex " + plan.model + " in workspace-write mode for " + id +
-            "? Confirm quota/cost and permission to send app and design inputs (" + plan.downloadedAssets +
-            " downloaded, " + plan.missingAssets + " missing). [implement] ") === "implement";
+          return await ask("【実行承認】Codex " + plan.model + " (workspace-write) " + id +
+            "\nアプリと確認済みのデザイン入力を送信します（採用 " + plan.downloadedAssets +
+            "、欠損・除外 " + plan.missingAssets + "）。利用枠・費用と送信を承認し、実行しますか？ [implement] ") === "implement";
         },
         onStarting: () => step("implement"),
       });
@@ -301,6 +398,8 @@ export async function runPipeline(command: CommandName, raw: unknown, io: Pipeli
       if (signal.aborted || (cause instanceof Stop && cause.code === "CANCELLED")) {
         transition(runs, id, state.status, { ...totals, status: "cancelled" });
       } else {
+        if (cause instanceof Stop && cause.code === "TERMS") io.print({ runId: id, substitution: "unavailable",
+          message: "必須素材が未確認・利用不可または不採用です。代替できないため停止します。" });
         const error: PhaseError = { phase: state.status, step: current,
           code: cause instanceof Stop ? cause.code : "STAGING", stitchRun: cause instanceof Stop ? cause.stitchRun : undefined };
         transition(runs, id, state.status, { ...totals, status: "failed", error });

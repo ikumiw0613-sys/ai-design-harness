@@ -29,6 +29,22 @@ const permission = z.enum(["verified", "unknown", "prohibited"]);
 export const AssetTerms = z.strictObject({ localUse: permission, redistribution: permission });
 export type AssetTerms = z.infer<typeof AssetTerms>;
 
+// User declarations for a single run. Never promote them into provider metadata.
+export const ReviewLabel = identifier.refine(s => !/^(unknown|none|na)$/i.test(s));
+const scope = z.enum(["allowed", "prohibited", "unknown"]);
+export const AssetReview = z.strictObject({
+  id: identifier, sha256: hash,
+  origin: z.enum(["ai", "own", "third", "external", "unknown"]),
+  generator: ReviewLabel.optional(), termsRef: ReviewLabel.optional(),
+  thirdParty: z.enum(["none", "present", "unknown"]),
+  termsStatus: z.enum(["reviewed", "not-applicable", "unknown"]),
+  license: permission,
+  purpose: z.literal("local-gallery-implementation"),
+  localUse: scope, externalAI: scope,
+  decision: z.enum(["use", "exclude"]),
+});
+export type AssetReview = z.infer<typeof AssetReview>;
+
 export const Asset = z.strictObject({
   id: identifier,
   kind: z.enum(["html", "image", "screenshot", "design-config", "font-reference", "icon-reference", "unsupported"]),
@@ -117,9 +133,12 @@ export const InputManifest = z.strictObject({
   schemaVersion: z.literal(1), runId: RunId, target: InputPath, policy: z.literal("preserve"),
   files: z.array(InputFile).min(1).max(2048),
   verifiedLocalUse: z.array(hash), acceptedMissing: z.array(identifier),
+  assetReviews: z.array(AssetReview).max(52).optional(),
+  substitutions: z.record(identifier, path).optional(),
   decisions: z.record(identifier, z.enum(["required", "optional"])),
   acceptedTokenReport: hash.optional(),
-}).refine(m => new Set(m.files.map(f => f.path.toLowerCase())).size === m.files.length);
+}).refine(m => new Set(m.files.map(f => f.path.toLowerCase())).size === m.files.length
+  && (!m.assetReviews || new Set(m.assetReviews.map(r => r.id)).size === m.assetReviews.length));
 export type InputManifest = z.infer<typeof InputManifest>;
 
 export const PipelineStep = z.enum(["generation-confirmation", "screen", "assets", "tokens", "review", "stage",

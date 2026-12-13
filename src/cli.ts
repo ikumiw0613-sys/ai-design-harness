@@ -27,7 +27,10 @@ export async function runCli(argv: string[], io: PipelineIO) {
     .option("--prompt <text>", "generate one design")
     .option("--screen-id <id>", "reuse an existing screen")
     .option("--resume <run-id>", "check a pending pipeline run without generating again")
-    .option("--prepare-only", "stop before Codex").option("--dry-run", "show a local plan only"));
+    .option("--prepare-only", "review assets and stage inputs without sending them to Codex")
+    .option("--dry-run", "show a local plan only"));
+  design.addHelpText("after", "\n素材は同じ出所・条件のものをまとめて確認します。第三者素材は個別に確認します。"
+    + "\n条件が不明なら unknown、停止は cancel。準備時の採用判断と Codex の実行承認は別です。");
   const implement = executionOptions(program.command("implement").description("Implement and validate a prepared run")
     .requiredOption("--run <id>", "prepared pipeline run ID"));
   const status = program.command("status").description("Read a pipeline record").requiredOption("--run <id>", "pipeline run ID");
