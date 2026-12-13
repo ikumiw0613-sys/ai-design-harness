@@ -1,6 +1,7 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
-import { basename, join } from "node:path";
+import { crc32, inflateSync } from "node:zlib";
+import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const endpoint = "https://stitch.googleapis.com/mcp";
@@ -51,6 +52,7 @@ export class StitchError extends Error {
 }
 
 type StitchOptions = {
+  confirmGeneratedScreen?: (id: string) => Promise<string | undefined>;
   env?: Partial<Record<"STITCH_API_KEY" | "STITCH_PROJECT_ID" | "STITCH_GENERATION_TIMEOUT_MS", string>>;
   fetch?: typeof fetch;
   timeoutMs?: number;
@@ -596,8 +598,8 @@ function apiKeyOf(options: StitchOptions) {
   return (options.env ?? process.env).STITCH_API_KEY?.trim() ?? "";
 }
 
-async function v2Schemas(session: StitchSession, options: StitchOptions) {
-  const tools = await listStitchTools(session, options);
+async function v2Schemas(session: StitchSession, options: StitchOptions, listed?: unknown[]) {
+  const tools = listed ?? await listStitchTools(session, options);
   return new Map(v2Tools.map((name) => {
     const tool = tools.map(record).find((item) => item?.name === name);
     return [name, record(tool?.inputSchema)] as const;
@@ -619,8 +621,8 @@ export async function inspectStitchV2Schemas(options: StitchOptions = {}) {
   }, "v2");
 }
 
-async function v2Client(session: StitchSession, options: StitchOptions) {
-  const schemas = await v2Schemas(session, options);
+async function v2Client(session: StitchSession, options: StitchOptions, listed?: unknown[]) {
+  const schemas = await v2Schemas(session, options, listed);
   function input(tool: V2Tool, args: Record<string, string | string[]>) {
     const schema = schemas.get(tool);
     const properties = record(schema?.properties) ?? {};
@@ -675,6 +677,10 @@ async function findV2Project(client: Awaited<ReturnType<typeof v2Client>>) {
   const project = (await client.rows("project_list", {}, ["projects"])).find((value) =>
     value.name === `projects/${client.projectId}` || [value.projectId, value.project_id, value.id].includes(client.projectId));
   if (!project) throw new StitchError("PROJECT", { tool: "project_list", reason: "V2_PROJECT_NOT_LISTED" });
+  if ([project.projectId, project.project_id].some(id => id !== undefined && id !== client.projectId)
+    || (typeof project.name === "string" && project.name.startsWith("projects/") && project.name !== `projects/${client.projectId}`)) {
+    throw new StitchError("PROJECT", { tool: "project_list", reason: "PROJECT_MISMATCH" });
+  }
   const type = project.projectType ?? project.project_type;
   if (typeof type === "string" && type !== "DESIGN_V2") {
     throw new StitchError("PROJECT", { tool: "project_list", reason: "PROJECT_TYPE_INCOMPATIBLE" });
@@ -749,6 +755,10 @@ async function canvasSnapshot(client: Awaited<ReturnType<typeof v2Client>>, key:
     // canvasId is shared by a canvas and is not assumed to identify a screen.
     // Use an opaque digest of the returned resource name without exposing its value.
     const name = node.name;
+    if (screen && ([node.projectId, node.project_id].some(id => id !== undefined && id !== client.projectId)
+      || (typeof name === "string" && name.startsWith("projects/") && !name.startsWith(`projects/${client.projectId}/`)))) {
+      throw new StitchError("PROJECT", { tool: "canvas_list", reason: "PROJECT_MISMATCH" });
+    }
     const legacyId = node.id ?? node.nodeId ?? node.node_id ?? node.canvasNodeId ?? node.canvas_node_id;
     const id = typeof name === "string" && name.length > 0 && name.length <= 2048 && !name.includes(key)
       ? `node-${createHash("sha256").update(name).digest("hex")}` : legacyId;
@@ -844,6 +854,38 @@ export async function inspectStitchV2File(id: string, options: StitchOptions = {
 
 type Baseline = { projectId: string; ids: string[]; paths: string[] };
 
+// Supported screenshot subset: non-interlaced 8-bit RGB/RGBA.
+function verifyScreenshot(bytes: Buffer) {
+  const invalid = () => new StitchError("RESPONSE", { reason: "INVALID_SCREENSHOT" });
+  if (bytes.length < 45 || !bytes.subarray(0, 8).equals(pngSignature)) throw invalid();
+  const width = bytes.readUInt32BE(16);
+  const height = bytes.readUInt32BE(20);
+  if (!width || !height || width > 10000 || height > 10000 || bytes[24] !== 8
+    || ![2, 6].includes(bytes[25]) || bytes[26] || bytes[27] || bytes[28]) throw invalid();
+  const stride = 1 + width * (bytes[25] === 2 ? 3 : 4);
+  if (height * stride > 64 * 1024 * 1024) throw invalid();
+  const chunks: Buffer[] = [];
+  for (let at = 8; at + 12 <= bytes.length;) {
+    const size = bytes.readUInt32BE(at);
+    const end = at + size + 8;
+    const type = bytes.toString("latin1", at + 4, at + 8);
+    if (end + 4 > bytes.length || crc32(bytes.subarray(at + 4, end)) !== bytes.readUInt32BE(end)
+      || (at === 8 && (type !== "IHDR" || size !== 13))) throw invalid();
+    if (type === "IDAT") chunks.push(bytes.subarray(at + 8, end));
+    else if (type === "IEND") {
+      if (size || end + 4 !== bytes.length) throw invalid();
+      let pixels;
+      try { pixels = inflateSync(Buffer.concat(chunks), { maxOutputLength: stride * height }); }
+      catch { throw invalid(); }
+      if (pixels.length !== stride * height) throw invalid();
+      for (let i = 0; i < pixels.length; i += stride) if (pixels[i] > 4) throw invalid();
+      return { width, height };
+    } else if (at !== 8 && !/^[a-z]/.test(type)) throw invalid();
+    at = end + 4;
+  }
+  throw invalid();
+}
+
 async function doV2(prompt: string | undefined, run: string | undefined, options: StitchOptions, selectedId?: string) {
   const key = apiKeyOf(options);
   const root = options.outputDirectory ?? artifactsDirectory;
@@ -922,17 +964,28 @@ async function doV2(prompt: string | undefined, run: string | undefined, options
       if (selectedId !== undefined && nodes.some((node) => node.screen && node.id === selectedId && !node.path)) {
         throw new StitchError("RESPONSE", { stage: "screen-fetch", reason: "UNSUPPORTED_SOURCE_URI" });
       }
-      const fresh = nodes.filter((item) => item.screen && (selectedId === undefined || item.id === selectedId) && !baseline.ids.includes(item.id)
-        && item.path !== undefined && !baseline.paths.includes(item.path) && /\.html?$/i.test(item.path));
+      const fresh = nodes.filter(item => item.screen && (selectedId === undefined || item.id === selectedId)
+        && !baseline.ids.includes(item.id));
       const screen = fresh[0];
       if (!screen) throw selectedId === undefined ? new StitchError("PENDING", { stage: "screen-fetch" })
         : new StitchError("RESPONSE", { stage: "screen-fetch", reason: "SCREEN_ID_NOT_FOUND" });
-      if (fresh.length > 1) throw new StitchError("RESPONSE", { stage: "screen-fetch", reason: "AMBIGUOUS_NEW_SCREENS" });
-      if (!screen.path) throw new StitchError("RESPONSE", { stage: "screen-fetch", reason: "UNSUPPORTED_SOURCE_URI" });
+      if (fresh.length > 1 || nodes.some(n => n !== screen && n.screen && n.path === screen.path)) {
+        throw new StitchError("RESPONSE", { stage: "screen-fetch", reason: "AMBIGUOUS_NEW_SCREENS" });
+      }
+      if (!screen.path || !/\.html?$/i.test(screen.path) || baseline.paths.includes(screen.path)) {
+        throw new StitchError("RESPONSE", { stage: "screen-fetch", reason: "UNSUPPORTED_SOURCE_URI" });
+      }
+      if (selectedId === undefined && options.confirmGeneratedScreen
+        && await options.confirmGeneratedScreen(screen.id) !== screen.id) {
+        throw new StitchError("RESPONSE", { stage: "screen-fetch", reason: "SCREEN_CONFIRMATION_REQUIRED" });
+      }
       const screenPath = screen.path;
       // A nearby file does not prove that it is this screen's screenshot.
       const candidate = screen.imagePath;
-      const imagePath = candidate && !baseline.paths.includes(candidate) ? candidate : undefined;
+      const imagePath = candidate && /\.png$/i.test(candidate) && !baseline.paths.includes(candidate)
+        && candidate.slice(0, candidate.lastIndexOf("/") + 1) === screenPath.slice(0, screenPath.lastIndexOf("/") + 1)
+        && !nodes.some(n => n !== screen && (n.imagePath === candidate || n.path === candidate))
+        ? candidate : undefined;
       async function file(path: string, expectedMime: "text/html" | "image/png") {
         const result = await client.call("file_get", { projectId, paths: [path] });
         const entries = result.fileEntries ?? result.files ?? result.entries;
@@ -943,29 +996,40 @@ async function doV2(prompt: string | undefined, run: string | undefined, options
         if (typeof entry.mimeType !== "string" || entry.mimeType.split(";", 1)[0]?.trim().toLowerCase() !== expectedMime) {
           throw new StitchError("RESPONSE", { tool: "file_get", reason: "FILE_MIME_MISMATCH" });
         }
-        return entry.content;
+        return entry;
       }
       const assets = await runStage(options, "html-fetch", async () => {
-        const html = await file(screenPath, "text/html");
+        const entry = await file(screenPath, "text/html");
+        const html = entry.content;
         if (typeof html !== "string" || !html.trim() || html.includes(key)) {
           throw new StitchError("RESPONSE", { tool: "file_get", reason: "MISSING_FILE_CONTENT" });
         }
         if (!/<(?:!doctype\s+html\b|html\b|head\b|body\b|main\b|div\b)/i.test(html)) {
           throw new StitchError("RESPONSE", { tool: "file_get", reason: "INVALID_HTML_CONTENT" });
         }
-        return html;
+        const sizeBytes = Buffer.byteLength(html);
+        if (sizeBytes > 10 * 1024 * 1024 || (entry.contentSizeBytes !== undefined && entry.contentSizeBytes !== String(sizeBytes))) {
+          throw new StitchError("RESPONSE", { reason: "HTML_SIZE_MISMATCH" });
+        }
+        return { html, sizeBytes, sha256: createHash("sha256").update(html).digest("hex") };
       });
-      let imageFailure: Readonly<FailureDetails> | undefined = imagePath ? undefined : { reason: "IMAGE_NOT_ADVERTISED" };
+      let imageFailure: Readonly<FailureDetails> | undefined = imagePath ? undefined
+        : { reason: candidate ? "IMAGE_PATH_MISMATCH" : "IMAGE_NOT_ADVERTISED" };
       const png = await runStage(options, "image-fetch", async () => {
         if (!imagePath) return;
-        const data = await file(imagePath, "image/png");
+        const entry = await file(imagePath, "image/png");
+        const data = entry.content;
         if (typeof data !== "string" || data.includes(key)) {
           throw new StitchError("RESPONSE", { tool: "file_get", reason: "MISSING_IMAGE_CONTENT" });
         }
         // Only save byte-verified PNGs. Never fetch a URL from tool output.
+        if (data.length > 13981016) throw new StitchError("RESPONSE", { reason: "IMAGE_SIZE_LIMIT" });
         const bytes = Buffer.from(data, "base64");
-        if (bytes.subarray(0, pngSignature.length).equals(pngSignature)
-          && bytes.toString("base64").replace(/=+$/, "") === data.replace(/=+$/, "")) return bytes;
+        if (bytes.length <= 10 * 1024 * 1024 && !bytes.includes(key)
+          && (entry.contentSizeBytes === undefined || entry.contentSizeBytes === String(bytes.length))
+          && bytes.toString("base64") === data) {
+          return { bytes, dimensions: verifyScreenshot(bytes), sha256: createHash("sha256").update(bytes).digest("hex") };
+        }
         throw new StitchError("RESPONSE", { tool: "file_get", reason: "UNSUPPORTED_IMAGE_CONTENT" });
       }).catch((error: unknown) => {
         if (!(error instanceof StitchError)) throw error;
@@ -979,22 +1043,27 @@ async function doV2(prompt: string | undefined, run: string | undefined, options
         const missing = png ? [] : ["image"];
         const written: string[] = [];
         try {
-          const files: [string, string | Buffer][] = [[htmlPath, assets]];
-          if (savedImagePath && png) files.push([savedImagePath, png]);
+          const files: [string, string | Buffer][] = [[htmlPath, assets.html]];
+          if (savedImagePath && png) files.push([savedImagePath, png.bytes]);
           files.push([metadataPath, JSON.stringify({
             provider: "stitch", mcpVersion: "v2", projectId, screenId: screen.id,
+            sourceHtmlPath: screenPath, htmlSha256: assets.sha256, htmlSizeBytes: assets.sizeBytes,
             status: png ? "complete" : "partial", files: png ? ["screen.html", "screen.png"] : ["screen.html"],
             missing, imageFailure,
           }, null, 2) + "\n"]);
           for (const [path, data] of files) {
             await writeFile(path, data, { flag: "wx" });
             written.push(path);
+            const digest = path === htmlPath ? assets.sha256 : path === savedImagePath ? png?.sha256 : undefined;
+            if (digest && createHash("sha256").update(await readFile(path)).digest("hex") !== digest) throw new StitchError("SAVE");
           }
         } catch {
           for (const path of written) await rm(path, { force: true }).catch(() => undefined);
           throw new StitchError("SAVE", { kind: "filesystem" });
         }
-        return { screenName: screen.id, htmlPath, imagePath: savedImagePath, metadataPath, missing, imageFailure };
+        return { screenName: screen.id, htmlPath, imagePath: savedImagePath, metadataPath, missing, imageFailure,
+          projectId, sourceHtmlPath: screenPath, htmlSha256: assets.sha256, htmlSizeBytes: assets.sizeBytes,
+          screenshot: png && { sourcePath: imagePath, sizeBytes: png.bytes.length, sha256: png.sha256, ...png.dimensions } };
       });
     }, "v2");
   } catch (error) {
@@ -1013,4 +1082,324 @@ export function resumeStitchV2(run: string, options: StitchOptions = {}) {
 
 export function fetchStitchV2Screen(id: string, options: StitchOptions = {}) {
   return doV2(undefined, undefined, options, id);
+}
+
+// Shape only. Never pass a remote value through to the diagnostic callback.
+function heroFileShape(entries: unknown, key: string, projectId: string) {
+  let remaining = 40;
+  let truncated = false;
+  const typeOf = (v: unknown) => v === null ? "null" : Array.isArray(v) ? "array" : typeof v;
+  function visit(value: unknown, depth: number): unknown {
+    remaining--;
+    const type = typeOf(value);
+    if (typeof value === "string") {
+      const text = value.trim();
+      const urlLike = /^(?:[a-z][a-z0-9+.-]*:\/\/|\/\/|data:|blob:)/i.test(text);
+      const binaryCandidate = /^data:[^,]*;base64,/i.test(text)
+        || (!urlLike && text.length >= 16 && text.length % 4 !== 1 && /^[A-Za-z0-9+/_-]+={0,2}$/.test(text));
+      return { type, length: value.length, urlLike, binaryCandidate };
+    }
+    if (!value || typeof value !== "object") return { type };
+    if (depth >= 6) {
+      truncated = true;
+      return { type, depthLimit: true };
+    }
+    if (Array.isArray(value)) {
+      const sample: unknown[] = value.slice(0, 3);
+      const items: unknown[] = [];
+      for (const item of sample) {
+        if (!remaining) break;
+        items.push(visit(item, depth + 1));
+      }
+      if (items.length < value.length) truncated = true;
+      const binaryCandidate = sample.length > 0 && sample.every((n) =>
+        typeof n === "number" && Number.isInteger(n) && n >= 0 && n <= 255);
+      return { type, length: value.length, sampleTypes: sample.map(typeOf), binaryCandidate, items };
+    }
+    const fields = [];
+    for (const name in value) {
+      if (!Object.hasOwn(value, name)) continue;
+      if (!remaining) { truncated = true; break; }
+      const safe = /^[a-zA-Z_][a-zA-Z0-9_]{0,39}$/.test(name) && !name.includes(key) && !name.includes(projectId)
+        && !/key|token|secret|password|credential|authorization|cookie|signature|bearer/i.test(name)
+        && !/^[A-Za-z0-9_]{24,}$/.test(name);
+      fields.push({ name: safe ? name : "[redacted]", shape: visit(Reflect.get(value, name), depth + 1) });
+    }
+    return { type, fields };
+  }
+  const shape = visit(entries, 0);
+  return { shape, truncated };
+}
+
+// Walk JPEG segments, including stuffed bytes and restart markers in progressive scans.
+// This checks structure and dimensions without decompressing untrusted pixels.
+function jpegDimensions(bytes: Buffer) {
+  const invalid = new StitchError("RESPONSE", { reason: "INVALID_JPEG" });
+  if (bytes.length < 128 || bytes.readUInt16BE(0) !== 0xffd8) throw invalid;
+  let offset = 2, width = 0, height = 0, components = 0;
+  let quantization = false, huffman = false, scanned = false;
+  while (offset < bytes.length) {
+    if (bytes[offset++] !== 0xff) throw invalid;
+    while (bytes[offset] === 0xff) offset++;
+    const marker = bytes[offset++];
+    if (marker === 0xd9 && scanned && offset === bytes.length) return { width, height };
+    if (offset + 2 > bytes.length) throw invalid;
+    const length = bytes.readUInt16BE(offset);
+    const end = offset + length;
+    if (length < 2 || end > bytes.length) throw invalid;
+    if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+      if (width || length < 11 || bytes[offset + 2] !== 8) throw invalid;
+      height = bytes.readUInt16BE(offset + 3);
+      width = bytes.readUInt16BE(offset + 5);
+      components = bytes[offset + 7];
+      if (![1, 3, 4].includes(components) || length !== 8 + 3 * components) throw invalid;
+      if (!width || !height || width > 10000 || height > 10000 || width * height > 40000000) {
+        throw new StitchError("RESPONSE", { reason: "INVALID_JPEG_DIMENSIONS" });
+      }
+    } else if (marker === 0xdb && length >= 67) quantization = true;
+    else if (marker === 0xc4 && length >= 20) huffman = true;
+    else if (marker === 0xda) {
+      const count = bytes[offset + 2];
+      if (!quantization || !huffman || !count || count > components || length !== 6 + 2 * count) throw invalid;
+      offset = end;
+      while (offset < bytes.length) {
+        if (bytes[offset] !== 0xff) { offset++; continue; }
+        const next = bytes[offset + 1];
+        if (next !== 0 && !(next >= 0xd0 && next <= 0xd7)) break;
+        offset += 2;
+      }
+      if (offset === end) throw invalid;
+      scanned = true;
+      continue;
+    } else if (!(marker >= 0xe0 && marker <= 0xef) && marker !== 0xfe && !(marker === 0xdd && length === 4)) {
+      throw invalid;
+    }
+    offset = end;
+  }
+  throw invalid;
+}
+
+async function assetDirectory(prefix: string) {
+  try {
+    const root = resolve(artifactsDirectory);
+    if (!(await lstat(root)).isDirectory() || await realpath(root) !== root) throw new Error();
+    return await mkdtemp(join(root, prefix));
+  } catch {
+    throw new StitchError("SAVE", { kind: "filesystem" });
+  }
+}
+
+async function saveHero(bytes: Buffer) {
+  const dir = await assetDirectory("stitch-hero-");
+  try {
+    const name = "hero_curated_ceramic.jpg";
+    await writeFile(join(dir, name), bytes, { flag: "wx", mode: 0o600 });
+    return join("artifacts", basename(dir), name);
+  } catch {
+    throw new StitchError("SAVE", { kind: "filesystem" });
+  }
+}
+
+const heroPath = "images/hero_curated_ceramic.jpg";
+const configPath = "design-systems/creative-gallery/tailwind.config.js";
+const galleryPaths = [
+  heroPath, "images/work_brutalist_arch.jpg", "images/work_botanical_print.jpg",
+  "images/work_glass_vessel.jpg", "images/work_textile_weave.jpg", "images/work_type_specimen.jpg",
+  "images/work_bronze_sculpture.jpg", configPath,
+];
+
+function validateAsset(asset: { content: string; mime: unknown; size: unknown }, photo: boolean, key: string) {
+  let digest;
+  let dimensions;
+  if (photo) {
+    if (asset.mime !== "image/jpeg" || asset.content.length > 13981016) {
+      throw new StitchError("RESPONSE", { reason: "JPEG_MIME_OR_SIZE" });
+    }
+    const bytes = Buffer.from(asset.content, "base64");
+    if (!bytes.length || bytes.length > 10 * 1024 * 1024 || bytes.toString("base64") !== asset.content || bytes.includes(key)) {
+      throw new StitchError("RESPONSE", { reason: "UNSUPPORTED_JPEG_CONTENT" });
+    }
+    if (asset.size !== String(bytes.length)) throw new StitchError("RESPONSE", { reason: "SIZE_MISMATCH" });
+    dimensions = jpegDimensions(bytes);
+    digest = bytes;
+  } else {
+    if ((asset.mime !== "text/javascript" && asset.mime !== "application/javascript")
+      || !asset.content.trim() || Buffer.byteLength(asset.content) > 256 * 1024
+      || /[\0\uFFFD]/.test(asset.content) || /^\s*</.test(asset.content)) {
+      throw new StitchError("RESPONSE", { reason: "UNSUPPORTED_CONFIG_CONTENT" });
+    }
+    digest = Buffer.from(asset.content);
+  }
+  if (!photo && asset.size !== undefined && String(asset.size) !== String(digest.length)) {
+    throw new StitchError("RESPONSE", { reason: "SIZE_MISMATCH" });
+  }
+  const sha256 = createHash("sha256").update(digest).digest("hex");
+  return { digest, sha256, dimensions, mime: asset.mime };
+}
+
+
+function assetTransport(options: StitchOptions, deadline?: AbortSignal) {
+  let received = 0;
+  const request = options.fetch ?? fetch;
+  const bounded: StitchOptions = { ...options, timeoutMs: 30_000, fetch: async (url, init) => {
+    if (url !== endpoint + "/v2" || init?.redirect !== "error") throw new StitchError("CONFIG");
+    if (deadline?.aborted) throw new StitchError("TIMEOUT");
+    const signal = deadline && init.signal ? AbortSignal.any([deadline, init.signal]) : deadline ?? init.signal;
+    const response = await request(url, { ...init, signal });
+    if (!response.body) return response;
+    if (!response.ok) {
+      await response.body.cancel().catch(() => undefined);
+      return response;
+    }
+    let bytes = 0;
+    const body = response.body.pipeThrough(new TransformStream({
+      transform(chunk: Uint8Array, controller) {
+        bytes += chunk.byteLength;
+        received += chunk.byteLength;
+        if (received > 160 * 1024 * 1024) throw new StitchError("RESPONSE", { reason: "TOTAL_BODY_LIMIT" });
+        if (bytes > 30 * 1024 * 1024) throw new StitchError("RESPONSE", { reason: "BODY_LIMIT" });
+        controller.enqueue(chunk);
+      },
+    }));
+    return new Response(body, { status: response.status, headers: response.headers });
+  } };
+  return { bounded, overLimit: () => received > 160 * 1024 * 1024 };
+}
+
+function assetEntry(entry: Record<string, unknown> | undefined, expected: string, key: string) {
+  const content = /\.jpe?g$/i.test(expected) ? entry?.data : entry?.content;
+  if (!entry || entry.path !== expected || typeof content !== "string" || content.includes(key)) {
+    throw new StitchError("RESPONSE", { reason: "UNVERIFIED_FILE_ENTRY" });
+  }
+  return { content, mime: entry.mimeType, size: entry.contentSizeBytes };
+}
+
+export async function withScreenAssets(
+  screen: { projectId: string; screenId: string; sourceHtmlPath: string; sha256: string },
+  options: StitchOptions, deadline: AbortSignal,
+  collect: (get: (path: string) => Promise<ReturnType<typeof validateAsset>>) => Promise<void>,
+) {
+  const key = apiKeyOf(options);
+  const { bounded } = assetTransport(options, deadline);
+  return withStitchSession(bounded, async session => {
+    if (session.projectId !== screen.projectId) throw new StitchError("PROJECT");
+    const client = await v2Client(session, bounded);
+    await findV2Project(client);
+    const nodes = (await canvasSnapshot(client, key)).filter(n => n.screen &&
+      (n.id === screen.screenId || n.path === screen.sourceHtmlPath));
+    if (nodes.length !== 1 || nodes[0].id !== screen.screenId || nodes[0].path !== screen.sourceHtmlPath) {
+      throw new StitchError("RESPONSE", { reason: "SCREEN_CHANGED" });
+    }
+    async function file(path: string) {
+      if (!projectPath(path, key)) throw new StitchError("CONFIG");
+      const { fileEntries } = await client.call("file_get", { projectId: session.projectId, paths: [path] });
+      return assetEntry(Array.isArray(fileEntries) && fileEntries.length === 1 ? record(fileEntries[0]) : undefined, path, key);
+    }
+    const html = await file(screen.sourceHtmlPath);
+    if (typeof html.mime !== "string" || html.mime.split(";")[0].trim().toLowerCase() !== "text/html"
+      || createHash("sha256").update(html.content).digest("hex") !== screen.sha256) {
+      throw new StitchError("RESPONSE", { reason: "SCREEN_CHANGED" });
+    }
+    await collect(async path => {
+      const jpeg = /\.jpe?g$/i.test(path);
+      if (!jpeg && !/(^|\/)tailwind\.config\.js$/.test(path)) throw new StitchError("CONFIG");
+      const asset = await file(path);
+      const limit = jpeg ? 10 * 1024 * 1024 : 256 * 1024;
+      if ((typeof asset.size === "string" && Number(asset.size) > limit)
+        || (jpeg ? asset.content.length > 13981016 || Buffer.byteLength(asset.content, "base64") > limit
+          : Buffer.byteLength(asset.content) > limit)) throw new StitchError("RESPONSE", { reason: "ASSET_LIMIT" });
+      if (!jpeg && /(?:[?&](?:signature|token|x-goog-signature|x-amz-signature)=|data:[^,\s]*;base64,|\bBearer\s+)/i.test(asset.content)) {
+        throw new StitchError("RESPONSE", { reason: "UNSAFE_CONFIG" });
+      }
+      return validateAsset(asset, jpeg, key);
+    });
+  }, "v2");
+}
+
+export async function probeGalleryAsset(
+  screenId: string, htmlHash: string, target: "hero" | "tailwind" | "all",
+  options: StitchOptions & { save?: boolean; onDiagnostic?: (data: Record<string, unknown>) => void } = {},
+) {
+  const batch = target === "all";
+  if (batch ? options.save !== true : target !== "hero" && (target !== "tailwind" || options.save)) {
+    throw new StitchError("CONFIG");
+  }
+  const paths = batch ? galleryPaths : [target === "hero" ? heroPath : configPath];
+  const key = apiKeyOf(options);
+  const { bounded, overLimit } = assetTransport(options);
+  return withStitchSession(bounded, async (session) => {
+    const tools = await listStitchTools(session, bounded);
+    const fileList = tools.some((tool) => record(tool)?.name === "file_list");
+    const has = (name: string) => tools.some((tool) => record(tool)?.name === name);
+    options.onDiagnostic?.({ stage: "tools/list", fileList, fileGet: has("file_get"),
+      projectList: has("project_list"), canvasList: has("canvas_list"), conversation: has("conversation_send_message") });
+    const client = await v2Client(session, bounded, tools);
+    await findV2Project(client);
+    const screens = (await canvasSnapshot(client, key)).filter((n) => n.screen && n.id === screenId);
+    const source = screens[0]?.path;
+    // Exactly two parent traversals from screens/<id>/<file>.html must reach project root.
+    if (screens.length !== 1 || !source || !/^screens\/[\w.-]+\/[\w.-]+\.html$/.test(source)
+      || paths.some((path) => !projectPath(path, key))) throw new StitchError("RESPONSE", { reason: "UNVERIFIED_PROJECT_PATH" });
+
+    async function get(expected: string) {
+      const result = await client.call("file_get", { projectId: session.projectId, paths: [expected] });
+      const entries = result.fileEntries;
+      const entry = Array.isArray(entries) && entries.length === 1 ? record(entries[0]) : undefined;
+      options.onDiagnostic?.({ stage: expected === source ? "screen" : target, entries: Array.isArray(entries) ? entries.length : -1,
+        matchingPath: entry?.path === expected, stringContent: typeof entry?.content === "string",
+        encodingDeclared: entry?.encoding !== undefined, hasBlob: entry?.blob !== undefined,
+        ...(target === "hero" && expected === heroPath ? { fileEntries: heroFileShape(entries, key, session.projectId) } : {}) });
+      return assetEntry(entry, expected, key);
+    }
+    const html = await get(source);
+    if (html.mime !== "text/html" || createHash("sha256").update(html.content).digest("hex") !== htmlHash
+      || paths.some((path) => !html.content.includes('src="../../' + path + '"'))) throw new StitchError("RESPONSE", { reason: "SCREEN_CHANGED" });
+    if (!batch) {
+      const path = paths[0];
+      const { digest, sha256, dimensions } = validateAsset(await get(path), target === "hero", key);
+      const saved = target === "hero" && options.save === true ? { savedPath: await saveHero(digest) } : {};
+      return { target, fileList, path, bytes: digest.length, sha256, ...dimensions, ...saved };
+    }
+
+    const dir = await assetDirectory("stitch-gallery-");
+    let totalBytes = 0;
+    let stopReason: string | undefined;
+    const assets = [];
+    for (const path of paths) {
+      const source = { path, reference: "../../" + path, usageTerms: "unverified" };
+      if (!stopReason) {
+        try {
+          const { digest, sha256, dimensions, mime } = validateAsset(await get(path), path !== configPath, key);
+          if (totalBytes + digest.length > 50 * 1024 * 1024) {
+            throw new StitchError("RESPONSE", { reason: "TOTAL_SIZE_LIMIT" });
+          }
+          const localPath = basename(path);
+          await writeFile(join(dir, localPath), digest, { flag: "wx", mode: 0o600 })
+            .catch(() => { throw new StitchError("SAVE"); });
+          totalBytes += digest.length;
+          assets.push({ ...source, status: "saved", localPath, mime, bytes: digest.length, sha256, dimensions: dimensions ?? null });
+          continue;
+        } catch (error) {
+          const code = error instanceof StitchError ? error.code : "REQUEST";
+          const reason = error instanceof StitchError ? error.details.reason ?? code : code;
+          assets.push({ ...source, status: "failed", code, reason });
+          if (["AUTH", "QUOTA", "SESSION", "TIMEOUT", "SAVE"].includes(code)
+            || reason === "TOTAL_SIZE_LIMIT" || overLimit()) stopReason = reason;
+          continue;
+        }
+      }
+      assets.push({ ...source, status: "skipped", reason: stopReason });
+    }
+    const missing = assets.filter((asset) => asset.status !== "saved");
+    const status = !missing.length ? "complete" : missing.length === paths.length ? "failed" : "partial";
+    const manifest = { status, htmlHash, totalBytes, assets };
+    const manifestName = "asset-manifest.json";
+    const run = basename(dir);
+    try {
+      await writeFile(join(dir, manifestName), JSON.stringify(manifest, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+    } catch {
+      throw new StitchError("SAVE", { run, reason: "MANIFEST_SAVE_FAILED" });
+    }
+    return { status, manifestPath: join("artifacts", run, manifestName), totalBytes, saved: paths.length - missing.length, missing };
+  }, "v2");
 }

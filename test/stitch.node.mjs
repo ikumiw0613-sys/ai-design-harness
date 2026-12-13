@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { probeGalleryAsset } from "../src/providers/stitch.ts";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -17,7 +19,7 @@ const screenName = "projects/123/screens/first";
 const html = "<!doctype html><title>Gallery</title>";
 const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg==";
 
-function mockV2({ image = true, wait = false, multiple = false, extraRequired = false, timeout = false, imageError = false, existing = false, canvasNodes, fileReply } = {}) {
+function mockV2({ image = true, wait = false, multiple = false, extraRequired = false, timeout = false, imageError = false, existing = false, canvasNodes, fileReply, allowedAsset } = {}) {
   const calls = [];
   const schema = (name, fields, required = fields) => ({
     name, inputSchema: { type: "object", properties: Object.fromEntries(fields.map((field) =>
@@ -66,7 +68,8 @@ function mockV2({ image = true, wait = false, multiple = false, extraRequired = 
           break;
         case "file_get":
           assert.equal(args.projectId, "123");
-          assert.ok(args.paths.every((path) => path.startsWith("screens/fresh/")));
+          assert.ok(args.paths.every((path) => path.startsWith("screens/fresh/") || path === allowedAsset
+            || (Array.isArray(allowedAsset) && allowedAsset.includes(path))));
           if (imageError && args.paths[0].endsWith(".png")) return new Response(null, { status: 503 });
           if (fileReply) return json(fileReply(args.paths[0]));
           result = { files: args.paths.map((path) => ({ path, content: path.endsWith(".png") ? png : html,
@@ -78,6 +81,185 @@ function mockV2({ image = true, wait = false, multiple = false, extraRequired = 
     },
   };
 }
+
+// 2x1 grayscale JPEG with one constant block and single-symbol DC/AC tables.
+function heroJpeg(width = 2, height = 1) {
+  const header = Buffer.from("ffc0000b080000000001011100", "hex");
+  header.writeUInt16BE(height, 5);
+  header.writeUInt16BE(width, 7);
+  const table = (id) => Buffer.concat([Buffer.from([0xff, 0xc4, 0, 20, id, 1]), Buffer.alloc(16)]);
+  return Buffer.concat([Buffer.from("ffd8ffdb004300", "hex"), Buffer.alloc(64, 1), header,
+    table(0), table(16), Buffer.from("ffda0008010100003f003fffd9", "hex")]);
+}
+
+test("asset probe reads only the matching screen and one fixed project asset", async () => {
+  for (const target of ["hero", "tailwind"]) {
+    const path = target === "hero" ? "images/hero_curated_ceramic.jpg" : "design-systems/creative-gallery/tailwind.config.js";
+    const page = '<img src="../../' + path + '">';
+    const hash = createHash("sha256").update(page).digest("hex");
+    const data = target === "hero" ? heroJpeg()
+      : Buffer.from("throw new Error('never execute');");
+    const mock = mockV2({ existing: true, allowedAsset: path, fileReply: (requested) => ({ structuredContent: { fileEntries: [
+      requested === path ? { path, mimeType: target === "hero" ? "image/jpeg" : "text/javascript",
+        ...(target === "hero" ? { data: data.toString("base64") } : { content: data.toString() }), contentSizeBytes: String(data.length) }
+        : { path: requested, mimeType: "text/html", content: page },
+    ] } }) });
+    const result = await probeGalleryAsset("fresh", hash, target, { env, fetch: mock.fetch });
+    assert.deepEqual(mock.calls, ["project_list", "canvas_list", "file_get", "file_get"]);
+    assert.deepEqual(result, { target, path, fileList: false, bytes: data.length, sha256: createHash("sha256").update(data).digest("hex"),
+      ...(target === "hero" ? { width: 2, height: 1 } : {}) });
+  }
+});
+
+test("asset probe rejects mismatched paths, wrong MIME, invalid JPEG and size mismatch without logging content", async () => {
+  const path = "images/hero_curated_ceramic.jpg";
+  const page = '<img src="../../' + path + '">';
+  const hash = createHash("sha256").update(page).digest("hex");
+  const jpeg = heroJpeg();
+  for (const override of [{ path: "other.jpg" }, { mimeType: "text/html" }, { data: "bad" }, { contentSizeBytes: "1" },
+    { contentSizeBytes: undefined }, { data: jpeg.toString("base64") + "\n" }, { data: heroJpeg(0).toString("base64") },
+    { data: heroJpeg(8000, 8000).toString("base64") }, { data: Buffer.alloc(jpeg.length).toString("base64") },
+    { data: jpeg.subarray(0, -2).toString("base64"), contentSizeBytes: String(jpeg.length - 2) }]) {
+    const events = [];
+    const mock = mockV2({ existing: true, allowedAsset: path, fileReply: (requested) => ({ structuredContent: { fileEntries: [
+      requested === path ? { path, mimeType: "image/jpeg", data: jpeg.toString("base64"),
+        contentSizeBytes: String(jpeg.length), ...override }
+        : { path: requested, mimeType: "text/html", content: page },
+    ] } }) });
+    await assert.rejects(probeGalleryAsset("fresh", hash, "hero", { env, fetch: mock.fetch,
+      onDiagnostic: (data) => events.push(data) }), { code: "RESPONSE" });
+    assert.equal(events.at(-1).stage, "hero");
+    assert.doesNotMatch(JSON.stringify(events), /other\.jpg|test-only-key|<img|\/9j/);
+  }
+});
+
+test("explicit hero save writes only decoded data under a fresh artifacts directory", async () => {
+  const path = "images/hero_curated_ceramic.jpg";
+  const page = '<img src="../../' + path + '">';
+  const jpeg = heroJpeg();
+  const mock = mockV2({ existing: true, allowedAsset: path, fileReply: (requested) => ({ structuredContent: { fileEntries: [
+    requested === path ? { path, mimeType: "image/jpeg", contentSizeBytes: String(jpeg.length), data: jpeg.toString("base64"),
+      etag: "private", resourceUri: "https://example.invalid/private" }
+      : { path: requested, mimeType: "text/html", content: page },
+  ] } }) });
+  const base = fileURLToPath(new URL("../artifacts/", import.meta.url));
+  await mkdir(base, { recursive: true });
+  const result = await probeGalleryAsset("fresh", createHash("sha256").update(page).digest("hex"), "hero",
+    { env, fetch: mock.fetch, save: true });
+  assert.match(result.savedPath, /^artifacts[\\/]stitch-hero-[a-zA-Z0-9]{6}[\\/]hero_curated_ceramic\.jpg$/);
+  const dir = join(base, result.savedPath.split(/[\\/]/)[1]);
+  try {
+    assert.deepEqual(await readFile(join(dir, "hero_curated_ceramic.jpg")), jpeg);
+    assert.equal(result.sha256, createHash("sha256").update(jpeg).digest("hex"));
+    assert.doesNotMatch(JSON.stringify(result), /private|test-only-key|\/9j/);
+    assert.deepEqual(mock.calls, ["project_list", "canvas_list", "file_get", "file_get"]);
+  } finally {
+    await rm(dir, { recursive: true });
+  }
+});
+
+test("gallery batch verifies and saves eight fixed assets, retaining valid files on partial failure", async (t) => {
+  const paths = ["images/hero_curated_ceramic.jpg", "images/work_brutalist_arch.jpg", "images/work_botanical_print.jpg",
+    "images/work_glass_vessel.jpg", "images/work_textile_weave.jpg", "images/work_type_specimen.jpg",
+    "images/work_bronze_sculpture.jpg", "design-systems/creative-gallery/tailwind.config.js"];
+  const page = paths.map((path) => 'src="../../' + path + '"').join(" ");
+  const hash = createHash("sha256").update(page).digest("hex");
+  const base = fileURLToPath(new URL("../artifacts/", import.meta.url));
+  await mkdir(base, { recursive: true });
+  for (const [failures, status] of [[0, "complete"], [1, "partial"], [8, "failed"]]) {
+    const jpeg = heroJpeg();
+    const config = "throw new Error('must never execute');";
+    const mock = mockV2({ existing: true, allowedAsset: paths, fileReply: (path) => {
+      const index = paths.indexOf(path);
+      const entry = index < 0 ? { path, mimeType: "text/html", content: page }
+        : index === 7 ? { path, content: config, mimeType: "text/javascript" }
+        : { path, mimeType: "image/jpeg", data: jpeg.toString("base64"), contentSizeBytes: String(jpeg.length) };
+      if (index >= 0 && (index === 2 && failures || failures === 8)) entry.contentSizeBytes = "0";
+      return { structuredContent: { fileEntries: [{ ...entry, resourceUri: "https://example.invalid/private" }] } };
+    } });
+    const result = await probeGalleryAsset("fresh", hash, "all", { env, save: true, fetch: mock.fetch });
+    assert.match(result.manifestPath, /^artifacts[\\/]stitch-gallery-[a-zA-Z0-9]{6}[\\/]asset-manifest\.json$/);
+    const dir = join(base, result.manifestPath.split(/[\\/]/)[1]);
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const json = await readFile(join(dir, "asset-manifest.json"), "utf8");
+    assert.doesNotMatch(json, /example.invalid|test-only-key|must never execute|\/9j/);
+    const manifest = JSON.parse(json);
+    assert.equal(manifest.status, status);
+    assert.equal(result.status, status);
+    assert.equal(result.saved, 8 - failures);
+    assert.equal(result.missing.length, failures);
+    assert.deepEqual(manifest.assets.map((a) => a.path), paths);
+    assert.deepEqual(mock.calls, ["project_list", "canvas_list", ...Array(9).fill("file_get")]);
+    let total = 0;
+    for (const asset of manifest.assets) {
+      assert.equal(asset.usageTerms, "unverified");
+      if (asset.status === "failed") {
+        assert.equal(asset.reason, "SIZE_MISMATCH");
+        continue;
+      }
+      const bytes = await readFile(join(dir, asset.localPath));
+      const photo = asset.path.endsWith(".jpg");
+      assert.deepEqual(bytes, photo ? jpeg : Buffer.from(config));
+      assert.deepEqual(asset.dimensions, photo ? { width: 2, height: 1 } : null);
+      assert.equal(asset.bytes, bytes.length);
+      assert.equal(asset.sha256, createHash("sha256").update(bytes).digest("hex"));
+      total += bytes.length;
+    }
+    assert.equal(manifest.totalBytes, total);
+  }
+});
+
+async function unknownHero(fields) {
+  const path = "images/hero_curated_ceramic.jpg";
+  const page = '<img src="../../' + path + '">';
+  const hash = createHash("sha256").update(page).digest("hex");
+  const events = [];
+  const mock = mockV2({ existing: true, allowedAsset: path, fileReply: (requested) => ({ structuredContent: { fileEntries: [
+    requested === path ? { path, ...fields } : { path: requested, mimeType: "text/html", content: page },
+  ] } }) });
+  await assert.rejects(probeGalleryAsset("fresh", hash, "hero", { env, fetch: mock.fetch,
+    onDiagnostic: (event) => events.push(event) }), (error) => error.details.reason === "UNVERIFIED_FILE_ENTRY");
+  assert.equal(events.at(-2).fileEntries, undefined);
+  assert.equal(events.at(-1).matchingPath, true);
+  return events.at(-1);
+}
+
+test("hero diagnostics describe nested content and byte candidates without disclosing values", async () => {
+  const event = await unknownHero({ payload: { href: "https://example.invalid/private?signature=hidden",
+    bytes: png, parts: [null, false, { pixels: [255, 0, 42, 70] }] }, apiKey: env.STITCH_API_KEY,
+    [env.STITCH_API_KEY]: "hidden", mimeType: "image/jpeg", etag: "private" });
+  const field = (obj, name) => obj.fields.find((f) => f.name === name).shape;
+  const payload = field(event.fileEntries.shape.items[0], "payload");
+  assert.equal(field(payload, "href").urlLike, true);
+  assert.deepEqual(field(payload, "bytes"), { type: "string", length: png.length, urlLike: false, binaryCandidate: true });
+  const parts = field(payload, "parts");
+  assert.deepEqual(parts.sampleTypes, ["null", "boolean", "object"]);
+  const pixels = field(parts.items[2], "pixels");
+  assert.equal(pixels.length, 4);
+  assert.equal(pixels.binaryCandidate, true);
+  assert.equal(JSON.stringify(event).includes(png), false);
+  assert.doesNotMatch(JSON.stringify(event), /example|private|signature|hidden|apiKey|test-only-key|image\/jpeg|hero_curated/);
+});
+
+test("hero diagnostics bound wide arrays, nested objects and field counts", async () => {
+  const event = await unknownHero({ nested: { a: { b: { c: { d: { unreachable: true } } } } },
+    rows: Array(500).fill("private"), ...Object.fromEntries(Array.from({ length: 500 }, (_, i) => ["field" + i, i])) });
+  assert.equal(event.fileEntries.truncated, true);
+  const line = JSON.stringify(event);
+  assert.match(line, /depthLimit/);
+  assert.doesNotMatch(line, /unreachable|field499|private/);
+  assert.ok(Buffer.byteLength(line) <= 8192);
+});
+
+test("asset probe stops before asset requests for unsafe paths or drifted HTML", async () => {
+  for (const sourceUri of ["../outside.html", "https://example.invalid/x", "screens/fresh/index.html"]) {
+    const mock = mockV2({ canvasNodes: [{ id: "fresh", sourceType: "SCREEN", sourceUri }],
+      fileReply: (path) => ({ structuredContent: { fileEntries: [{ path, mimeType: "text/html", content: html }] } }) });
+    await assert.rejects(probeGalleryAsset("fresh", "different", "hero", { env, fetch: mock.fetch }),
+      (error) => error.details.reason === (sourceUri.startsWith("screens/") ? "SCREEN_CHANGED" : "UNVERIFIED_PROJECT_PATH"));
+    assert.ok(mock.calls.filter((name) => name === "file_get").length <= 1);
+  }
+});
 
 test("read-only file inspection separates envelopes and hides HTML, URLs, base64, and keys", async () => {
   const secretUrl = "https://example.invalid/?token=private";
@@ -120,7 +302,7 @@ test("failed file parsing distinguishes directory creation from artifact saving"
 test("V2 fileEntries saves the matching UTF-8 HTML once and records the unavailable image", async (t) => {
   const actualHtml = "<!doctype html><html><body>作品一覧</body></html>";
   const secretUrl = "https://example.invalid/?token=private";
-  const entry = { path: "screens/fresh/index.html", content: actualHtml, contentSizeBytes: "64",
+  const entry = { path: "screens/fresh/index.html", content: actualHtml, contentSizeBytes: String(Buffer.byteLength(actualHtml)),
     etag: "etag-value", mimeType: "text/html", resourceUri: secretUrl };
   const mock = mockV2({ existing: true, image: false, fileReply: () => ({
     structuredContent: { fileEntries: [entry] },
@@ -148,6 +330,7 @@ test("V2 fileEntries rejects missing, multiple, mismatched, or invalid HTML file
     [[{ ...good, path: "other.html" }], "FILE_PATH_MISMATCH"],
     [[{ ...good, mimeType: "image/png" }], "FILE_MIME_MISMATCH"],
     [[{ ...good, content: undefined }], "MISSING_FILE_CONTENT"],
+    [[{ ...good, contentSizeBytes: "1" }], "HTML_SIZE_MISMATCH"],
     [[{ ...good, content: "plain text" }], "INVALID_HTML_CONTENT"],
   ];
   for (const [entries, reason] of cases) {
@@ -173,7 +356,7 @@ test("V2 canvasNodes use resource names to distinguish screens sharing one canva
   const first = { canvasId: "shared", name: "projects/123/canvases/shared/nodes/first", sourceType: "SCREEN",
     sourceUri: "screens/fresh/index.html", createTime: "2026-01-01", etag: "v1", height: 100, width: 100,
     title: "First", updateTime: "2026-01-01", x: 0, y: 0 };
-  const second = { ...first, name: "projects/123/canvases/shared/nodes/second", deviceType: "DESKTOP" };
+  const second = { ...first, name: "projects/123/canvases/shared/nodes/second", sourceUri: "screens/second/index.html", deviceType: "DESKTOP" };
   const mock = mockV2({ canvasNodes: [first, second] });
   const options = { env, fetch: mock.fetch, outputDirectory: await fixtureDirectory(t) };
   const screens = await listStitchV2Screens(options);

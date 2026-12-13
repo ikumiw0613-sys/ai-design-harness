@@ -24,6 +24,7 @@ export type CodexResult = {
   answer?: string;
   usage?: CodexUsage;
   error?: ErrorCode;
+  diagnostic?: { jsonl?: FailureHint; stderr?: FailureHint; turnCompleted: boolean };
   termination?: "confirmed" | "unconfirmed" | "not-started";
 };
 
@@ -35,6 +36,21 @@ function obj(value: unknown): Record<string, unknown> | undefined {
   return typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
 
+// Only fixed labels can cross the diagnostic boundary, never excerpts from CLI output.
+function failureHint(text: string) {
+  if (/model_not_found|unsupported_model|model[^\n]{0,120}(?:not (?:available|supported|found)|does not exist)|access to (?:the |this )?model/i.test(text)) return "MODEL_UNAVAILABLE";
+  if (/invalid_api_key|unauthorized|authentication failed|not logged in|token expired|status 401/i.test(text)) return "AUTH";
+  if (/rate.limit|quota|usage limit|too many requests|status 429/i.test(text)) return "USAGE_LIMIT";
+  if (/unexpected argument|invalid value for|unrecognized option|unknown argument/i.test(text)) return "CLI_ARGUMENT";
+  if (/invalid_image|invalid image|unsupported image|failed to (?:load|read) image/i.test(text)) return "IMAGE_INPUT";
+  if (/not inside a trusted directory|not a git repository/i.test(text)) return "WORKSPACE";
+  if (/sandbox[^\n]{0,60}(?:failed|denied)|permission denied|forbidden|status 403/i.test(text)) return "ACCESS_DENIED";
+  if (/failed to load config|invalid configuration|error loading config/i.test(text)) return "CONFIG";
+  if (/timed out|connection (?:reset|refused)|stream disconnected|error sending request|dns error/i.test(text)) return "NETWORK";
+  return "UNCLASSIFIED";
+}
+type FailureHint = ReturnType<typeof failureHint>;
+
 // Shared with the ST-002 probe: streaming UTF-8 decoding preserves split multibyte characters.
 export async function readCodexEvents(stream: Readable, limit = limitBytes) {
   stream.setEncoding("utf8");
@@ -43,6 +59,7 @@ export async function readCodexEvents(stream: Readable, limit = limitBytes) {
   let answer: string | undefined;
   let completed = false;
   let failed = false;
+  let hint: FailureHint | undefined;
   let usage: CodexUsage | undefined;
   function parse(line: string) {
     if (!line.trim()) return;
@@ -60,7 +77,13 @@ export async function readCodexEvents(stream: Readable, limit = limitBytes) {
         if (Object.values(values).some((item) => item !== undefined)) usage = values;
       }
     }
-    if (event.type === "turn.failed" || event.type === "error") failed = true;
+    if (event.type === "turn.failed" || event.type === "error") {
+      failed = true;
+      const error = obj(event.error);
+      const next = failureHint([error?.code, event.code, error?.message, event.message, event.error]
+        .filter((v): v is string => typeof v === "string").map(v => v.slice(0, 4096)).join("\n"));
+      if (!hint || next !== "UNCLASSIFIED") hint = next;
+    }
     const item = obj(event.item);
     if (event.type === "item.completed" && item?.type === "agent_message" && typeof item.text === "string") answer = item.text;
   }
@@ -76,7 +99,7 @@ export async function readCodexEvents(stream: Readable, limit = limitBytes) {
     }
   }
   if (pending.trim()) parse(pending);
-  return { answer, completed, failed, ...(usage ? { usage } : {}) };
+  return { answer, completed, failed, ...(hint ? { hint } as const : {}), ...(usage ? { usage } : {}) };
 }
 
 function within(root: string, target: string, allowSame = false) {
@@ -88,7 +111,7 @@ function equivalentPath(a: string, b: string) {
   return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 
-async function paths(input: CodexInput) {
+export async function validateCodexPaths(input: CodexInput) {
   if (![input.allowedRoot, input.workingDirectory, input.executable].every((path) => typeof path === "string" && isAbsolute(path))
     || (input.imagePath !== undefined && !isAbsolute(input.imagePath))
     || (process.platform === "win32" && !/\.exe$/i.test(input.executable))) throw new Error("INVALID_PATH");
@@ -133,8 +156,8 @@ export async function runCodex(input: CodexInput): Promise<CodexResult> {
     || !["review", "implement"].includes(input.mode) || !Number.isSafeInteger(input.timeoutMs)
     || input.timeoutMs < 1 || input.timeoutMs > 3_600_000
     || (input.model !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(input.model))) return result("INVALID_INPUT");
-  let validated: Awaited<ReturnType<typeof paths>>;
-  try { validated = await paths(input); } catch { return result("INVALID_PATH"); }
+  let validated: Awaited<ReturnType<typeof validateCodexPaths>>;
+  try { validated = await validateCodexPaths(input); } catch { return result("INVALID_PATH"); }
   if (input.signal?.aborted) return result("CANCELLED");
   // In 0.173.0 the root -a option is not propagated into exec; explicit config also disables auto-review.
   const args = ["-c", 'approval_policy="never"', "-c", 'approvals_reviewer="user"', "exec",
@@ -182,7 +205,21 @@ export async function runCodex(input: CodexInput): Promise<CodexResult> {
   input.signal?.addEventListener("abort", onAbort, { once: true });
   if (input.signal?.aborted) onAbort();
   const timer = setTimeout(() => stop("TIMEOUT"), input.timeoutMs);
-  stderr.on("data", (chunk: Buffer) => { stderrBytes += chunk.length; if (stderrBytes > limitBytes) stop("OUTPUT_LIMIT"); });
+  let stderrHint: FailureHint | undefined;
+  let tail = "";
+  const drained = new Promise<void>((done) => {
+    child.once("close", () => done());
+    stderr.once("end", done);
+    stderr.once("error", () => stop("IO_ERROR"));
+  });
+  stderr.on("data", (chunk: Buffer) => {
+    stderrBytes += chunk.length;
+    if (stderrBytes > limitBytes) return stop("OUTPUT_LIMIT");
+    const text = tail + chunk.toString("utf8");
+    const next = failureHint(text);
+    if (!stderrHint || next !== "UNCLASSIFIED") stderrHint = next;
+    tail = text.slice(-256);
+  });
   stdin.on("error", () => { /* Exit and stream status are handled without exposing error text. */ });
   child.once("error", () => { if (!spawned) startFailed = true; stop("START_FAILED"); });
   stdin.end(untrustedNotice + input.prompt, "utf8");
@@ -192,6 +229,7 @@ export async function runCodex(input: CodexInput): Promise<CodexResult> {
       return undefined;
     });
     await Promise.race([exit, stopped]);
+    if (!reason && (exitCode !== 0 || parsed?.failed)) await Promise.race([drained, stopped]);
     if (reason) {
       if (!exited && !startFailed) {
         let wait: ReturnType<typeof setTimeout> | undefined;
@@ -201,8 +239,10 @@ export async function runCodex(input: CodexInput): Promise<CodexResult> {
       }
       return { ...result(reason), termination: exited ? "confirmed" : startFailed ? "not-started" : "unconfirmed" };
     }
-    if (exitCode !== 0) return result("PROCESS_FAILED");
-    if (parsed?.failed) return result("TURN_FAILED");
+    if (exitCode !== 0 || parsed?.failed) {
+      return { ...result(exitCode !== 0 ? "PROCESS_FAILED" : "TURN_FAILED"),
+        diagnostic: { jsonl: parsed?.hint, stderr: stderrHint, turnCompleted: parsed?.completed === true } };
+    }
     if (!parsed?.completed || parsed.answer === undefined) return result("INCOMPLETE");
     return { status: "success", answer: parsed.answer, usage: parsed.usage, exitCode,
       elapsedMs: Math.round(performance.now() - started) };

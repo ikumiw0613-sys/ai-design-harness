@@ -97,6 +97,36 @@ describe("Codex CLI adapter", () => {
     expect(JSON.stringify(response)).not.toContain("private-secret");
   });
 
+  test("isolates JSONL errors and late split stderr without exposing model text or credentials", async () => {
+    mockChild((proc) => {
+      proc.stdout.end(line({ type: "item.completed", item: { type: "agent_message", text: "private-answer" } })
+        + line({ type: "turn.failed", error: { message: "model is not supported for private-account" } }));
+      proc.emit("exit", 1, null);
+      setImmediate(() => {
+        proc.stderr.write("Authoriz" + "ation: Bearer private-token\nunexpected argu");
+        proc.stderr.end("ment private-path");
+        proc.emit("close", 1, null);
+      });
+    });
+    const result = await runCodex(input({ mode: "implement", model: "gpt-6.3-astra" }));
+    expect(result).toMatchObject({ error: "PROCESS_FAILED", exitCode: 1,
+      diagnostic: { jsonl: "MODEL_UNAVAILABLE", stderr: "CLI_ARGUMENT", turnCompleted: false } });
+    expect(JSON.stringify(result)).not.toContain("private");
+    expect(state.spawn.mock.calls[0][1].slice(-5)).toEqual(["--image", image, "--model", "gpt-6.3-astra", "-"]);
+    expect(state.spawn).toHaveBeenCalledOnce();
+  });
+
+  test("does not echo unrecognized errors or classify ordinary agent messages as diagnostics", async () => {
+    mockChild((proc) => {
+      proc.stderr.end("https://private.invalid/?secret=private");
+      finish(proc, line({ type: "item.completed", item: { type: "agent_message", text: "quota" } })
+        + line({ type: "error", message: "private-message", code: "private-code" }), 1);
+    });
+    const result = await runCodex(input());
+    expect(result.diagnostic).toEqual({ jsonl: "UNCLASSIFIED", stderr: "UNCLASSIFIED", turnCompleted: false });
+    expect(JSON.stringify(result)).not.toContain("private");
+  });
+
   test("classifies spawn errors without revealing error details", async () => {
     mockChild((proc) => { proc.emit("error", new Error("private-secret")); proc.emit("close", -2, null); proc.stdout.end(); }, false);
     const response = await runCodex(input());
