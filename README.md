@@ -20,6 +20,18 @@ pnpm run cli --version
 
 比較実験用の独立した React アプリは [Creative Gallery](examples/gallery/README.md) にあります。起動・テスト手順と比較用の表示条件は同ディレクトリの README を参照してください。
 
+## Gallery の既存画面を再利用する
+
+対話端末でプロジェクト ID と画面 ID を実値に置き換えます。`--dry-run` はローカルの計画だけを表示します。`--prepare-only` は Stitch から取得し、素材を確認して入力を準備します。Codex は起動しません。
+
+```sh
+node dist/cli.js design-to-code --target examples/gallery --project-id PROJECT_ID --screen-id SCREEN_ID --prepare-only
+```
+
+- 取得経路から出所は推定しません。自分で AI 生成した同条件の素材なら `ai html,asset-1` のように選択し、生成元・確認した規約の識別子・第三者素材の有無を回答します。`all` は未回答の全件です。第三者素材を含む場合は 1 件ずつ利用許諾も確認します。ID に URL や秘密情報を入力しないでください。
+- 規約や提供可否が不明なら `unknown`、中止は `cancel` です。ローカル実装と Codex への提供が両方可能な場合のみ `both`、今回採用する場合は続けて `use` と回答します。HTML や画面に埋め込まれた内容も含めて判断してください。続行や採用の回答で利用許諾・再配布が確認済みになることはありません。
+- 採用できない必須画像は、表示された既存画像を指定して `replace 1` のように承認します。代替できない必須素材があれば停止します。確認結果は準備済み実行の `input-manifest.json` に保存します。旧形式の記録は `status` で参照できます。再確認は同じ画面 ID で新規に準備してください。`--resume` は生成待ち専用です。
+
 ## 開発時の検証
 
 ```sh
@@ -33,6 +45,6 @@ GitHub Actions は Ubuntu と Windows でインストール、上記の検証、
 
 ## 秘密情報と実行成果物
 
-現在の CLI に API キーは不要です。将来の連携で使う API キーは、シェルの環境変数や GitHub Actions の Secrets から渡してください。ローカルで保管する場合は Git 管理外の `.env.local` などを使い、コード、ログ、テストデータにキーを含めないでください。`.env.local` の値を CLI が自動で読み込む機能はありません。`.env.example` を追加する場合はダミー値のみを記載してください。
+Stitch への接続には環境変数 `STITCH_API_KEY` が必要です。API キーは、シェルの環境変数や GitHub Actions の Secrets から渡してください。ローカルで保管する場合は Git 管理外の `.env.local` などを使い、コード、ログ、テストデータにキーを含めないでください。`.env.local` の値を CLI が自動で読み込む機能はありません。`.env.example` を追加する場合はダミー値のみを記載してください。
 
 ビルド出力は `dist/` に生成されます。実行成果物を保存するときは、Git 管理外の `artifacts/` または `runs/` を使用してください。
