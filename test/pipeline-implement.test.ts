@@ -8,6 +8,7 @@ import { ownAsset } from "./asset-review.js";
 import { prepareRun } from "../src/pipeline/stage.js";
 import { extractDesignTokens } from "../src/pipeline/tokens.js";
 import { readRun } from "../src/pipeline/records.js";
+import { SubstitutionAnswer } from "../src/pipeline/schema.js";
 
 vi.mock("../src/providers/codex.js", async original => ({
   ...await original<typeof import("../src/providers/codex.js")>(), runCodex: vi.fn(),
@@ -27,14 +28,23 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-async function fixture(image = false) {
+const replacement = "public/artworks/blue-hour.svg";
+const item = { assetId: "asset-2", replacement, reason: "PRESERVE_EXISTING_ARTWORK" };
+const report = (...items: object[]) => JSON.stringify({ substitutions: items });
+
+async function fixture(image = false, substitute = false) {
   const dir = join(root, "artifacts/current");
   mkdirSync(dir, { recursive: true });
   mkdirSync(join(root, "gallery/src"), { recursive: true });
   for (const file of ["package.json", "pnpm-lock.yaml", "tsconfig.json", "index.html", "src/App.tsx", "src/data.ts", "src/App.check.tsx"]) {
     writeFileSync(join(root, "gallery", file), "test");
   }
-  const html = "<html><main>Gallery</main></html>";
+  const html = substitute ? '<html><img src="missing.webp"></html>' : "<html><main>Gallery</main></html>";
+  if (substitute) {
+    mkdirSync(join(root, "gallery/public/artworks"), { recursive: true });
+    writeFileSync(join(root, "gallery", replacement), "<svg/>");
+    writeFileSync(join(root, "gallery/public/artworks/other.svg"), "<svg>other</svg>");
+  }
   const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg==", "base64");
   writeFileSync(join(dir, "screen.html"), html);
   if (image) writeFileSync(join(dir, "screen.png"), png);
@@ -50,11 +60,14 @@ async function fixture(image = false) {
         ...(image ? { status: "downloaded", localPath: "screen.png", sourcePath: "screens/one/screen.png",
           width: 1, height: 1, sizeBytes: png.length, mimeType: "image/png", sha256: hash(png) }
           : { status: "unavailable", reason: "NOT_ADVERTISED" }) },
+      ...(substitute ? [{ id: item.assetId, kind: "image", usage: "img-src", terms, required: true,
+        sourcePath: "screens/one/missing.webp", status: "unavailable", reason: "UNSUPPORTED" }] : []),
     ],
   }));
   await extractDesignTokens(dir);
   const run = await prepareRun({ root, target: "gallery", designDirectory: "artifacts/current", request: "gallery",
     acceptedMissing: ["preview"],
+    substitutions: substitute ? { [item.assetId]: replacement } : undefined,
     assetReviews: [ownAsset("html", hash(html)), ...(image ? [ownAsset("preview", hash(png))] : [])],
     acceptedTokenReport: hash(readFileSync(join(dir, "tokens.json"))) });
   if (run.status !== "prepared") throw new Error("fixture failed");
@@ -91,6 +104,88 @@ it.each([false, true])("executes once in work with verified PNG=%s and stops at 
   expect(readFileSync(join(root, "gallery/src/App.tsx"), "utf8")).toBe("test");
   await expect(implementRun(input)).rejects.toThrow();
   expect(adapter).toHaveBeenCalledOnce();
+});
+
+it("records a bounded model report separately from approved replacements and actual changes", async () => {
+  const { input, dir, record } = await fixture(false, true);
+  const manifest = join(dir, "input-manifest.json");
+  const original = readFileSync(manifest);
+  const omitted = { assetId: "preview", replacement: "OMITTED", reason: "ASSET_UNAVAILABLE" };
+  adapter.mockResolvedValueOnce({ ...success, answer: report(item, omitted) });
+  expect((await implementRun(input)).status).toBe("validating");
+  expect(record().events.at(-1)?.implementation?.substitutionReport).toEqual({
+    status: "reported", source: "model", items: [item, omitted],
+  });
+  expect(JSON.parse(original.toString()).substitutions).toEqual({ "asset-2": replacement });
+  expect(readFileSync(manifest)).toEqual(original);
+  expect(readFileSync(join(dir, "work/app/src/App.tsx"), "utf8")).toBe("test");
+  expect(adapter.mock.calls[0][0]).not.toHaveProperty("reportTargets");
+});
+
+it.each([report(), "[]", report().padEnd(64 * 1024)])("accepts an explicit empty substitution report %#", async answer => {
+  const { input, record } = await fixture();
+  adapter.mockResolvedValueOnce({ ...success, answer });
+  expect((await implementRun(input)).status).toBe("validating");
+  expect(record().events.at(-1)?.implementation?.substitutionReport).toEqual({
+    status: "reported", source: "model", items: [],
+  });
+});
+
+it.each([undefined, "", "  "])("distinguishes a missing report from an empty list %#", async answer => {
+  const { input, record } = await fixture();
+  adapter.mockResolvedValueOnce({ ...success, answer });
+  expect((await implementRun(input)).status).toBe("validating");
+  expect(record().events.at(-1)?.implementation?.substitutionReport).toEqual({ status: "not-reported" });
+});
+
+it.each([
+  ["invalid JSON", '{ "substitutions": [private-response'],
+  ["unregistered ID", report({ ...item, assetId: "unknown", replacement: "OMITTED" })],
+  ["other existing artwork", report({ ...item, replacement: "public/artworks/other.svg" })],
+  ["another asset's approved path", report({ ...item, assetId: "preview" })],
+  ["override with category", report({ ...item, replacement: "OMITTED" })],
+  ["outside path", report({ ...item, replacement: "../private-response.svg" })],
+  ["unrecognized reason", report({ ...item, reason: "private-response" })],
+  ["duplicate ID", report(item, item)],
+  ["extra field", report({ ...item, comment: "Bearer private-response" })],
+  ["extra root key", JSON.stringify({ substitutions: [item], note: "private-response" })],
+  ["too many items", report(...Array(53).fill(item))],
+  ["oversized valid JSON", report(item).padEnd(64 * 1024 + 1)],
+])("discards the entire report on %s without failing or retrying implementation", async (_, answer) => {
+  const { input, record, dir } = await fixture(false, true);
+  const manifest = join(dir, "input-manifest.json");
+  const original = readFileSync(manifest);
+  adapter.mockResolvedValueOnce({ ...success, answer });
+  expect((await implementRun(input)).status).toBe("validating");
+  expect(record().events.at(-1)?.implementation?.substitutionReport).toEqual({ status: "invalid" });
+  expect(readFileSync(join(dir, "progress.jsonl"), "utf8")).not.toMatch(/private-response|blue-hour|PRESERVE_EXISTING_ARTWORK/);
+  expect(readFileSync(manifest)).toEqual(original);
+  expect(adapter).toHaveBeenCalledOnce();
+});
+
+it("bounds the count independently of duplicate IDs and limits each identifier and path", () => {
+  const substitutions = Array.from({ length: 52 }, (_, i) => ({ ...item, assetId: "asset-" + i }));
+  expect(SubstitutionAnswer.safeParse({ substitutions }).success).toBe(true);
+  expect(SubstitutionAnswer.safeParse({ substitutions: [...substitutions, { ...item, assetId: "extra" }] }).success).toBe(false);
+  for (const fields of [{ assetId: "a-".repeat(49) }, { replacement: "public/artworks/" + "x/".repeat(250) + "a.svg" }]) {
+    expect(SubstitutionAnswer.safeParse({ substitutions: [{ ...item, ...fields }] }).success).toBe(false);
+  }
+});
+
+it("reads a legacy implementation event without inventing a report", async () => {
+  const { input, record, dir } = await fixture();
+  await implementRun(input);
+  const path = join(dir, "progress.jsonl");
+  const legacy = readFileSync(path, "utf8").trimEnd().split("\n").map(line => {
+    const event = JSON.parse(line);
+    if (event.implementation) delete event.implementation.substitutionReport;
+    return JSON.stringify(event);
+  }).join("\n") + "\n";
+  writeFileSync(path, legacy);
+  expect(record().status).toBe("validating");
+  expect(record().events.at(-1)?.implementation?.substitutionReport).toBeUndefined();
+  await expect(implementRun(input)).rejects.toThrow("RUN_NOT_READY");
+  expect(readFileSync(path, "utf8")).toBe(legacy);
 });
 
 it("requires a model, explicit confirmation callback and verified executable", async () => {

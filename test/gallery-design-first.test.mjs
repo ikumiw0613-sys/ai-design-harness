@@ -1,5 +1,6 @@
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { crc32, deflateSync } from "node:zlib";
 import { afterEach, expect, test, vi } from "vitest";
@@ -53,33 +54,33 @@ test("prepares matching baseline and design assets without inference", async () 
   expect(await readFile(join(root, "runs", "codex", "gallery-S81hRR", "baseline", "src", "data.ts"), "utf8")).toBe("original");
 });
 
-test("sends the image and design-first prompt to the existing adapter once", async () => {
+test("replays the image and design-first prompt once with mock data", async () => {
   const root = await fixture(), run = await prepareDesignFirst(root);
-  const runner = vi.fn().mockResolvedValue({ status: "success", exitCode: 0, elapsedMs: 42 });
-  await implementDesignFirst(root, basename(run), process.execPath, runner);
-  expect(runner.mock.calls[0][0]).toMatchObject({ mode: "implement", workingDirectory: join(run, "work"),
+  const response = { status: "success", exitCode: 0, elapsedMs: 42 };
+  const { input } = await implementDesignFirst(root, basename(run), process.execPath, response);
+  expect(input).toMatchObject({ mode: "implement", workingDirectory: join(run, "work"),
     imagePath: join(run, "work", "reference", "screen.png"), timeoutMs: 900_000 });
-  const record = JSON.parse(await readFile(join(run, "design-first-execution.json"), "utf8"));
-  expect(record).toMatchObject({ status: "success", elapsedMs: 42, promptVersion: 3 });
-  expect(record.prompt.endsWith(runner.mock.calls[0][0].prompt)).toBe(true);
-  await expect(implementDesignFirst(root, basename(run), process.execPath, runner)).rejects.toThrow();
-  expect(runner).toHaveBeenCalledOnce();
+  const record = JSON.parse(await readFile(join(run, "mock-design-first-execution.json"), "utf8"));
+  expect(record).toMatchObject({ mock: true, status: "success", elapsedMs: 42, promptVersion: 3 });
+  expect(record.prompt.endsWith(input.prompt)).toBe(true);
+  await expect(implementDesignFirst(root, basename(run), process.execPath, response)).rejects.toMatchObject({ code: "EEXIST" });
 });
 
 test("rejects changed baseline or corrupted image before inference", async () => {
-  const root = await fixture(), run = await prepareDesignFirst(root), runner = vi.fn();
+  const root = await fixture(), run = await prepareDesignFirst(root), response = { status: "success" };
   await writeFile(join(run, "work", "reference", "screen.png"), "invalid");
-  await expect(implementDesignFirst(root, basename(run), process.execPath, runner)).rejects.toThrow();
+  await expect(implementDesignFirst(root, basename(run), process.execPath, response)).rejects.toThrow();
   await writeFile(join(run, "work", "reference", "screen.png"), pngFixture());
   await writeFile(join(run, "work", "gallery", "src", "data.ts"), "modified");
-  await expect(implementDesignFirst(root, basename(run), process.execPath, runner)).rejects.toThrow("INPUT_MISMATCH");
-  expect(runner).not.toHaveBeenCalled();
+  await expect(implementDesignFirst(root, basename(run), process.execPath, response)).rejects.toThrow("INPUT_MISMATCH");
+  expect(await readdir(run)).not.toContain("mock-design-first-execution.json");
 });
 
 test("records changed files and explicitly reports missing substitutions", async () => {
   const root = await fixture(), run = await prepareDesignFirst(root);
   await writeFile(join(run, "work", "gallery", "src", "data.ts"), "modified");
   const result = await recordDesignFirst(root, basename(run));
+  await expect(recordDesignFirst(root, basename(run))).rejects.toMatchObject({ code: "EEXIST" });
   expect(result).toMatchObject({ changedFiles: ["src/data.ts"], substitutions: "not-recorded" });
 });
 
@@ -87,4 +88,51 @@ test("rejects mismatched previous baselines before creating an experiment", asyn
   const root = await fixture();
   await writeFile(join(root, "runs", "codex", "gallery-R0PtXe", "baseline", "src", "data.ts"), "different");
   await expect(prepareDesignFirst(root)).rejects.toThrow("BASELINE_MISMATCH");
+});
+
+test("blocks direct legacy execution before callbacks or writes", async () => {
+  const root = await fixture(), run = await prepareDesignFirst(root), name = basename(run);
+  const callback = vi.fn();
+  const before = await readdir(run);
+  await expect(implementDesignFirst(root, name, process.execPath)).rejects.toThrow(/非推奨.*design-to-code.*implement/s);
+  await expect(implementDesignFirst(root, name, process.execPath, callback)).rejects.toThrow(/非推奨/);
+  expect(callback).not.toHaveBeenCalled();
+  expect(await readdir(run)).toEqual(before);
+});
+
+// Run the CLIs against synthetic inputs only. Node's permission model also blocks child processes.
+test.each(["gallery-design", "gallery-design-first", "gallery-codex-only"])("%s keeps safe commands and rejects execution", async (script) => {
+  const root = await fixture();
+  await mkdir(join(root, "scripts"));
+  for (const file of new Set(["gallery-design", script])) {
+    await copyFile(join("scripts", file + ".mjs"), join(root, "scripts", file + ".mjs"));
+  }
+  const cli = (...args) => spawnSync(process.execPath, [
+    "--permission", "--allow-fs-read=*", "--allow-fs-write=" + root, join("scripts", script + ".mjs"), ...args,
+  ], { cwd: root, encoding: "utf8", timeout: 5000 });
+  const previous = join(root, "runs", "codex", "gallery-S81hRR", "execution.json");
+  const original = await readFile(previous);
+  const prepared = cli("--prepare");
+  expect(prepared.status, prepared.stderr).toBe(0);
+  expect(prepared.stderr).toContain("非推奨");
+  const { run } = JSON.parse(prepared.stdout);
+  const name = basename(run), before = await readdir(run);
+  const commands = [["--implement", name, process.execPath]];
+  if (script === "gallery-codex-only") commands.push(["--verify", name]);
+  for (const args of commands) {
+    const refused = cli(...args);
+    expect(refused.status).toBe(1);
+    expect(refused.stdout).toBe("");
+    expect(refused.stderr).toContain("非推奨");
+    expect(refused.stderr).toContain("AI 推論と生成コードのホスト検証は停止");
+    expect(refused.stderr).toContain("pnpm cli design-to-code --help");
+    expect(refused.stderr).toContain("pnpm cli implement --help");
+    expect(await readdir(run)).toEqual(before);
+  }
+  if (script === "gallery-design-first") {
+    const recorded = cli("--record", name);
+    expect(recorded.status, recorded.stderr).toBe(0);
+    expect(JSON.parse(recorded.stdout)).toMatchObject({ executionStatus: "not-executed", changedFiles: [] });
+  }
+  expect(await readFile(previous)).toEqual(original);
 });

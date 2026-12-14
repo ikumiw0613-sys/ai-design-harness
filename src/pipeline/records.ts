@@ -4,6 +4,7 @@ import {
   readFileSync, realpathSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import {
   ImplementationHeartbeat, Phase, PipelineProgress, PipelineResult, ProgressEvent, RunId, RunRequest, RunStatus, Terminal, ValidationReport,
@@ -143,17 +144,26 @@ export function recordElapsed(root: string, id: string, elapsedMs: number) {
 
 type Summary = Omit<PipelineResult, "runId" | "status" | "startedAt" | "finishedAt" | "elapsedMs">;
 
+// Both entry points require evidence, even when a caller skips beginValidation.
+function verifiedImplementation(dir: string, request: RunRequest, events: ProgressEvent[]) {
+  const implementation = events.at(-1)?.implementation;
+  const start = events.at(-2);
+  const anchor = events.find(event => event.status === "prepared")?.inputManifestSha256;
+  if (!anchor || !implementation || implementation.exitCode !== 0 || implementation.error || implementation.integrityError
+    || implementation.termination !== "confirmed" || start?.launch?.requestedModel !== implementation.requestedModel
+    || (request.requestedModel && request.requestedModel !== implementation.requestedModel)) {
+    throw new Error("IMPLEMENTATION_NOT_VERIFIED");
+  }
+  check(isDeepStrictEqual(decode(read(join(dir, ".implementation-started"))),
+    { runId: request.runId, startedAt: start.finishedAt, launch: start.launch }));
+  return { anchor, implementation };
+}
+
 export function beginValidation(root: string, id: string) {
   const dir = directory(root, id);
   const state = readRun(root, id);
-  const implementation = state.events.at(-1)?.implementation;
-  const launch = state.events.at(-2)?.launch;
-  const anchor = state.events.find(event => event.status === "prepared")?.inputManifestSha256;
   check(state.status === "validating" && !existsSync(join(dir, "validation.json")) && !existsSync(join(dir, "changes.patch")));
-  if (!anchor || !implementation || implementation.exitCode !== 0 || implementation.error || implementation.integrityError
-    || implementation.termination !== "confirmed" || launch?.requestedModel !== implementation.requestedModel) {
-    throw new Error("IMPLEMENTATION_NOT_VERIFIED");
-  }
+  const { anchor, implementation } = verifiedImplementation(dir, state.request, state.events);
   const startedAt = new Date().toISOString();
   write(join(dir, ".validation-started"), { runId: id, startedAt });
   return { dir, anchor, implementation, startedAt };
@@ -180,8 +190,14 @@ export function transition(root: string, id: string, expected: Phase, change: Tr
       finishedAt, elapsedMs: Date.parse(finishedAt) - Date.parse(request.startedAt),
     }) : undefined;
     if (result) check(!request.requestedModel || request.requestedModel === result.requestedModel);
-    if (result?.status === "completed" && events.at(-1)?.implementation) {
-      check(result.validation && JSON.stringify(result.validation) === read(join(dir, "validation.json")).trim());
+    if (result?.status === "completed") {
+      const { implementation } = verifiedImplementation(dir, request, events);
+      // PipelineResult validates the report's runId and six checks when present.
+      // Require it only on write so older terminal records remain readable.
+      check(result.requestedModel === implementation.requestedModel && result.validation);
+      check(JSON.stringify(result.validation) === read(join(dir, "validation.json")).trim());
+      const paths = result.validation.changes.map(change => change.path);
+      check(new Set(paths).size === paths.length && isDeepStrictEqual(result.changedFiles, paths));
     }
     const event = parse(ProgressEvent, {
       launch: details.launch, implementation: details.implementation,

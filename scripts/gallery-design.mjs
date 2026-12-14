@@ -3,7 +3,23 @@ import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
 import { crc32, inflateSync } from "node:zlib";
-import { runCodex } from "../src/providers/codex.ts";
+
+export const legacyNotice = "非推奨の比較実験です。正式パイプラインを経由しない AI 推論と生成コードのホスト検証は停止しました。"
+  + " --implement と --verify は使用できません。"
+  + " 正式 CLI で新規に準備し、その実行 ID で実装してください。\npnpm cli design-to-code --help\npnpm cli implement --help";
+
+export function rejectLegacyExecution(mode) {
+  console.error(legacyNotice);
+  if (mode !== "--implement" && mode !== "--verify") return false;
+  process.exitCode = 1;
+  return true;
+}
+
+// Historical experiments accept only canned responses, never executable callbacks.
+export function mockImplementationResult(response) {
+  if (!response || typeof response !== "object" || typeof response.status !== "string") throw new Error(legacyNotice);
+  return structuredClone(response);
+}
 
 const workspace = fileURLToPath(new URL("../", import.meta.url));
 const skip = new Set(["node_modules", "dist", ".git", "coverage", ".vitest"]);
@@ -159,7 +175,8 @@ export async function prepareGallery(root) {
   return run;
 }
 
-export async function implementGallery(root, runName, executable, runner = runCodex) {
+export async function implementGallery(root, runName, executable, mockResult) {
+  const result = mockImplementationResult(mockResult);
   if (!/^gallery-[A-Za-z0-9]{6}$/.test(runName) || !isAbsolute(executable)) throw new Error("INVALID_ARGUMENTS");
   root = await realpath(root);
   const runs = await directory(root, "runs");
@@ -176,30 +193,23 @@ export async function implementGallery(root, runName, executable, runner = runCo
   if (metadata.promptVersion !== 2 || metadata.imageSource !== "user-supplied-manual"
     || metadata.htmlSha256 !== hash(html) || metadata.pngSha256 !== hash(png) || metadata.promptSha256 !== hash(prompt)
     || metadata.baselineSha256 !== await treeHash(gallery)) throw new Error("INVALID_REFERENCE");
-  const recordPath = join(run, "execution.json");
-  const record = { startedAt: new Date().toISOString(), status: "started", model: "default (not recorded)",
+  const recordPath = join(run, "mock-execution.json");
+  const record = { startedAt: new Date().toISOString(), model: "default (not recorded)",
     timeoutMs: 900_000, promptVersion: 2, promptSha256: hash(prompt), baselineSha256: metadata.baselineSha256,
     htmlSha256: hash(html), pngSha256: hash(png) };
-  await writeFile(recordPath, JSON.stringify(record, null, 2) + "\n", { flag: "wx" });
-  const result = await runner({ prompt, allowedRoot: root, workingDirectory: work, executable, imagePath, mode: "implement", timeoutMs: 900_000 });
-  await writeFile(recordPath, JSON.stringify({ ...record, status: result.status, finishedAt: new Date().toISOString(),
-    elapsedMs: result.elapsedMs, exitCode: result.exitCode, error: result.error, termination: result.termination }, null, 2) + "\n");
-  return result;
+  const input = { prompt, allowedRoot: root, workingDirectory: work, executable, imagePath, mode: "implement", timeoutMs: 900_000 };
+  await writeFile(recordPath, JSON.stringify({ ...record, mock: true, status: result.status, finishedAt: new Date().toISOString(),
+    elapsedMs: result.elapsedMs, exitCode: result.exitCode, error: result.error, termination: result.termination }, null, 2) + "\n", { flag: "wx" });
+  return { input, result };
 }
 
 async function main() {
-  const [mode, runName, executable, extra] = process.argv.slice(2);
-  if (mode === "--prepare" && !runName) {
-    console.log(JSON.stringify({ status: "prepared", run: await prepareGallery(workspace) }));
-  } else if (mode === "--implement" && runName && executable && !extra) {
-    const result = await implementGallery(workspace, runName, executable);
-    // Do not print untrusted model output or raw process streams.
-    console.log(JSON.stringify({ status: result.status, exitCode: result.exitCode, elapsedMs: result.elapsedMs,
-      error: result.error, termination: result.termination }));
-    if (result.status !== "success") process.exitCode = 1;
-  } else throw new Error("INVALID_ARGUMENTS");
+  const [mode, name] = process.argv.slice(2);
+  if (rejectLegacyExecution(mode)) return;
+  if (mode === "--prepare" && !name) console.log(JSON.stringify({ status: "prepared", run: await prepareGallery(workspace) }));
+  else throw new Error("INVALID_ARGUMENTS");
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
-  main().catch(() => { console.error("Gallery preparation or execution failed. Check inputs and local permissions."); process.exitCode = 1; });
+  main().catch(() => { console.error("Gallery preparation failed. Check inputs and local permissions."); process.exitCode = 1; });
 }

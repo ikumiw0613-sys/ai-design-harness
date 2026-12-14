@@ -100,14 +100,15 @@ function scan(html: string, visit: (tag: string, attrs: Map<string, string>, bod
   }
 }
 
-function discover(html: string, source: string) {
+export function discoverHtmlAssets(html: string, source: string) {
   const assets = new Map<string, Asset>();
+  const embedded = new Set<"inline-css" | "inline-svg">();
   let element = 0, count = 0;
   function add(ref: string, usage: string, need: "required" | "optional" | "review", kind: Asset["kind"]) {
     if (++count > 512) throw new Error("LIMIT");
     const path = resolveAssetPath(source, ref);
     const key = path ?? (ref ? "#" + ref : "#" + usage);
-    const data = /^data:/i.test(ref);
+    const data = /^\s*data:/i.test(ref);
     const config = kind === "design-config";
     const supported = path && (config ? /(^|\/)tailwind\.config\.js$/.test(path)
       : kind === "image" && /\.jpe?g$/i.test(path));
@@ -132,12 +133,14 @@ function discover(html: string, source: string) {
     if (assets.size > 50) throw new Error("LIMIT");
   }
   function css(text: string) {
+    embedded.add("inline-css");
     const tokens = /\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|url\((?:\s*"([^"]*)"\s*|\s*'([^']*)'\s*|([^)]*))\)|@import\s+["']([^"']+)["']|font-family\s*:/gi;
     for (const m of text.matchAll(tokens)) {
       if (m[4]) add(m[4], "stylesheet", "review", "unsupported");
       else if (/^font-family/i.test(m[0])) add("", "font-family", "optional", "font-reference");
       else if (/^url/i.test(m[0])) {
         const url = m[1] ?? m[2] ?? m[3].trim();
+        if (url.startsWith("#")) continue;
         if (/\.(woff2?|ttf|otf)(?:[?#]|$)/i.test(url)) add(url, "css-font", "optional", "font-reference");
         else add(url, "css-url", "review", "image");
       }
@@ -166,15 +169,22 @@ function discover(html: string, source: string) {
         else if (attrs.get("as") === "font" || /^https:\/\/fonts\.(googleapis|gstatic)\.com\//i.test(href)) add(href, "font-link", "optional", "font-reference");
         else if (/stylesheet/i.test(rel)) add(href, "stylesheet", "review", "unsupported");
       }
-      if (tag === "svg") add("", "inline-svg", "review", "unsupported");
+      if (tag === "svg") embedded.add("inline-svg");
+      if (tag === "image" || tag === "feimage" || tag === "use") {
+        for (const ref of [href, attrs.get("xlink:href")]) {
+          if (ref && !ref.startsWith("#")) add(ref, "svg-href", "required", "image");
+        }
+      }
       if (/\b(material-(symbols|icons)|fa[srb]?\b)/i.test(attrs.get("class") ?? "")) add("", "icon-class", "optional", "icon-reference");
       if (tag === "style") css(body);
       if (attrs.has("style")) css(attrs.get("style") ?? "");
     });
+    // Omitting a file cannot remove an embedded payload from the HTML sent to Codex.
+    if ([...assets.values()].some(a => a.usage === "data-uri")) stopReason = "INVALID";
   } catch (error) {
     stopReason = error instanceof Error && error.message === "LIMIT" ? "LIMIT" : "INVALID";
   }
-  return { assets: [...assets.values()], stopReason };
+  return { assets: [...assets.values()], embedded: [...embedded], stopReason };
 }
 
 function reasonFor(error: unknown, deadline: AbortSignal): Reason {
@@ -206,7 +216,7 @@ export async function collectAssets(
     || (env.STITCH_PROJECT_ID && env.STITCH_PROJECT_ID.trim() !== bundle.projectId)) throw new Error("INVALID_SCREEN");
   const bytes = await readFile(file);
   if (hash(bytes) !== origin.sha256 || (key && bytes.includes(key))) throw new Error("INVALID_SCREEN");
-  const found = discover(new TextDecoder("utf8", { fatal: true }).decode(bytes), bundle.sourceHtmlPath);
+  const found = discoverHtmlAssets(new TextDecoder("utf8", { fatal: true }).decode(bytes), bundle.sourceHtmlPath);
   let stop: Reason | undefined = found.stopReason;
   const target = join(dir, "assets");
   const pending = found.assets.filter(a => a.status === "discovered");
@@ -256,6 +266,6 @@ export async function collectAssets(
   if (await realpath(dir) !== dir) throw new Error("INVALID_DIRECTORY");
   await writeFile(join(dir, "asset-manifest.json"), JSON.stringify(manifest, null, 2) + "\n", { flag: "wx", mode: 0o600 });
   const failed = stop || manifest.assets.some(a => a.required && a.status !== "downloaded" && !replaceable(a));
-  const review = manifest.assets.some(a => a.needsDecision || a.status !== "downloaded");
-  return { manifest, status: failed ? "failed" : review ? "needs-review" : "complete" } as const;
+  const review = found.embedded.length > 0 || manifest.assets.some(a => a.needsDecision || a.status !== "downloaded");
+  return { manifest, embedded: found.embedded, status: failed ? "failed" : review ? "needs-review" : "complete" } as const;
 }

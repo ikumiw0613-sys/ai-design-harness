@@ -2,8 +2,7 @@ import { createHash } from "node:crypto";
 import { lstat, readFile, readdir, realpath, writeFile } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { prepareGallery, validatePng } from "./gallery-design.mjs";
-import { runCodex } from "../src/providers/codex.ts";
+import { mockImplementationResult, prepareGallery, rejectLegacyExecution, validatePng } from "./gallery-design.mjs";
 
 const workspace = fileURLToPath(new URL("../", import.meta.url));
 const skip = new Set(["node_modules", "dist", ".git", "coverage", ".vitest"]);
@@ -109,7 +108,8 @@ export async function prepareDesignFirst(root) {
   return run;
 }
 
-export async function implementDesignFirst(root, name, executable, runner = runCodex) {
+export async function implementDesignFirst(root, name, executable, mockResult) {
+  const result = mockImplementationResult(mockResult);
   if (!isAbsolute(executable)) throw new Error("INVALID_ARGUMENTS");
   const p = await paths(root, name);
   const manifest = JSON.parse(await readSafe(p.run, "design-first.json"));
@@ -122,14 +122,13 @@ export async function implementDesignFirst(root, name, executable, runner = runC
     || manifest.initialCodeSha256 !== (await snapshot(p.gallery)).hash) throw new Error("INPUT_MISMATCH");
   const adapter = await readFile(join(p.root, "src", "providers", "codex.ts"), "utf8");
   if (!adapter.includes(JSON.stringify(notice))) throw new Error("ADAPTER_NOTICE_CHANGED");
-  const recordPath = join(p.run, "design-first-execution.json");
-  const record = { startedAt: new Date().toISOString(), status: "started", ...manifest };
-  await writeFile(recordPath, JSON.stringify(record, null, 2) + "\n", { flag: "wx" });
-  const result = await runner({ prompt, allowedRoot: p.root, workingDirectory: p.work, executable,
-    imagePath: join(p.reference, "screen.png"), mode: "implement", timeoutMs: 900_000 });
-  await writeFile(recordPath, JSON.stringify({ ...record, status: result.status, finishedAt: new Date().toISOString(),
-    elapsedMs: result.elapsedMs, exitCode: result.exitCode, error: result.error, termination: result.termination }, null, 2) + "\n");
-  return result;
+  const recordPath = join(p.run, "mock-design-first-execution.json");
+  const record = { ...manifest, startedAt: new Date().toISOString() };
+  const input = { prompt, allowedRoot: p.root, workingDirectory: p.work, executable,
+    imagePath: join(p.reference, "screen.png"), mode: "implement", timeoutMs: 900_000 };
+  await writeFile(recordPath, JSON.stringify({ ...record, mock: true, status: result.status, finishedAt: new Date().toISOString(),
+    elapsedMs: result.elapsedMs, exitCode: result.exitCode, error: result.error, termination: result.termination }, null, 2) + "\n", { flag: "wx" });
+  return { input, result };
 }
 
 export async function recordDesignFirst(root, name) {
@@ -154,16 +153,13 @@ export async function recordDesignFirst(root, name) {
 }
 
 async function main() {
-  const [mode, name, executable, extra] = process.argv.slice(2);
+  const [mode, name, extra] = process.argv.slice(2);
+  if (rejectLegacyExecution(mode)) return;
   if (mode === "--prepare" && !name) console.log(JSON.stringify({ status: "prepared", run: await prepareDesignFirst(workspace) }));
-  else if (mode === "--implement" && name && executable && !extra) {
-    const result = await implementDesignFirst(workspace, name, executable);
-    console.log(JSON.stringify({ status: result.status, exitCode: result.exitCode, elapsedMs: result.elapsedMs,
-      error: result.error, termination: result.termination }));
-    if (result.status !== "success") process.exitCode = 1;
-  } else if (mode === "--record" && name && !executable) console.log(JSON.stringify(await recordDesignFirst(workspace, name)));
+  else if (mode === "--record" && name && !extra) console.log(JSON.stringify(await recordDesignFirst(workspace, name)));
   else throw new Error("INVALID_ARGUMENTS");
 }
+
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
   main().catch(() => { console.error("Design-first experiment failed. Check inputs, existing records, and local permissions."); process.exitCode = 1; });
 }

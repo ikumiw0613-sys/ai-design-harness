@@ -10,7 +10,7 @@ import { implementRun } from "./implement.js";
 import { preflightValidation, validateRun } from "./validate.js";
 import { createRun, readRun, recordStep, transition } from "./records.js";
 import { AssetReview, DesignBundle, ImplementationOptions, ReviewLabel, RunId,
-  type Asset, type AssetManifest, type PhaseError, type PipelineStep } from "./schema.js";
+  type Asset, type AssetManifest, type PhaseError, type PipelineStep, type ValidationCheck } from "./schema.js";
 
 export type PipelineIO = {
   root: string;
@@ -71,7 +71,9 @@ function summary(root: string, id: string) {
     artifacts: artifact ? "artifacts/" + artifact : undefined,
     downloadedAssets: result?.downloadedAssets ?? totals?.downloadedAssets,
     missingAssets: result?.missingAssets ?? totals?.missingAssets,
+    preflight: steps.find(s => s.preflight)?.preflight,
     validation: result?.validation?.checks,
+    warnings: result?.warnings,
     patch: existsSync(join(runs, id, "changes.patch")) ? path + "/changes.patch" : undefined,
     resume: status === "pending" ? id : undefined };
 }
@@ -111,6 +113,7 @@ class Stop extends Error {
 
 type Ask = NonNullable<PipelineIO["ask"]>;
 const label = (a: Asset) => [a.id, a.kind, a.usage, a.sourcePath, a.reason,
+  a.references && "参照箇所=" + [...new Set(a.references.map(r => r.usage))].join(","),
   a.required ? "必須" : a.needsDecision ? "要分類" : "任意", "ローカル許諾=" + a.terms.localUse, "再配布=" + a.terms.redistribution].filter(Boolean).join(" ");
 
 async function reviewGroup(remaining: Asset[], ask: Ask) {
@@ -152,7 +155,8 @@ async function reviewGroup(remaining: Asset[], ask: Ask) {
   }
   if (conditionsKnown(selected[0], info)) {
     const scope = await ask("【利用条件】" + selected.map(a => a.id).join(", ")
-      + "\n埋め込み素材も含め、Gallery のローカル実装・検証と外部AI（Codex）への提供について確認した条件を入力。再配布は対象外。\n"
+      + "\nHTML はインラインCSS・インラインSVGなど埋め込み内容を含む全文が対象です。画像とスクリーンショットは各ファイル単位です。"
+      + "\nGallery のローカル実装・検証と外部AI（Codex）への提供について確認した条件を入力。再配布は対象外。\n"
       + "both=両方可能 / local=ローカルのみ可能・提供禁止 / denied=利用禁止 / unknown=未確認 > ");
     if (!["both", "local", "denied", "unknown"].includes(scope)) throw new Stop("CANCELLED");
     info.localUse = scope === "denied" ? "prohibited" : scope === "unknown" ? "unknown" : "allowed";
@@ -168,9 +172,10 @@ async function reviewGroup(remaining: Asset[], ask: Ask) {
 }
 
 async function review(manifest: AssetManifest, ask: Ask, confirm: (text: string, word?: string) => Promise<void>,
-  candidates: string[]) {
+  candidates: ReturnType<typeof replacementCandidates>, embedded: Awaited<ReturnType<typeof collectAssets>>["embedded"]) {
   const decisions: Record<string, "required" | "optional"> = Object.create(null);
   const substitutions: Record<string, string> = Object.create(null);
+  const reviewedReplacements: Record<string, string> = Object.create(null);
   const assetReviews: AssetReview[] = [];
   const undecided = manifest.assets.filter(a => a.needsDecision);
   if (undecided.length) {
@@ -193,21 +198,36 @@ async function review(manifest: AssetManifest, ask: Ask, confirm: (text: string,
     remaining = remaining.filter(a => !group.some(r => r.id === a.id));
   }
   const omitted = manifest.assets.filter(a => !assetReviews.some(r => r.id === a.id && r.decision === "use"));
-  if (omitted.some(a => a.kind === "image") && manifest.assets.some(a => a.kind === "screenshot" && !omitted.includes(a))) {
-    await confirm("【画面の確認】除外・欠損画像がスクリーンショットに写っていない場合のみ入力。不明なら中止し画面も除外してください。", "clear");
+  if (embedded.length) {
+    const kinds = embedded.map(kind => kind === "inline-svg" ? "インラインSVG" : "インラインCSS");
+    await confirm("【埋め込み確認】HTML 内に " + kinds.join("・") + " を検出しました。個別ファイルを除外しても埋め込み内容は残ります。"
+      + "\n埋め込み内容すべての利用と Codex への提供を確認し、採用する場合のみ入力。不明なら cancel で中止。", "embedded");
+    const html = manifest.assets.find(a => a.kind === "html" && a.localPath === manifest.htmlPath);
+    const approval = assetReviews.find(r => r.id === html?.id && r.decision === "use");
+    if (!approval) throw new Stop("TERMS");
+    approval.includesEmbedded = true;
+  }
+  const screenshot = manifest.assets.find(a => a.kind === "screenshot");
+  const screenReview = assetReviews.find(r => r.id === screenshot?.id && r.decision === "use");
+  if (screenReview && omitted.some(a => a.kind === "image")) {
+    await confirm("【画面の確認】除外・欠損画像がスクリーンショットに写っていないことを目視確認した場合のみ入力。自動判定は行いません。不明なら中止し画面も除外してください。", "clear");
+    screenReview.screenshotClear = true;
   }
   for (const a of omitted.filter(a => a.required)) {
     if (!replaceable(a) || !candidates.length) throw new Stop("ASSET");
-    const answer = await ask("【必須画像の代替】" + label(a) + "\n元画像を除外し既存アプリの画像を使います。利用・外部AI提供可能な候補のみ承認してください。\n"
-      + candidates.map((path, i) => (i + 1) + " " + path).join("\n") + "\n承認は replace 番号（例 replace 1）、中止は cancel > ");
+    const answer = await ask("【必須画像の代替】" + label(a) + "\n元画像のファイルを除外し、実装には既存アプリの画像を使います。HTML・CSS 内の参照は残ります。利用・外部AI提供可能な候補のみ承認してください。\n"
+      + candidates.map(({ path }, i) => (i + 1) + " " + path).join("\n") + "\n承認は replace 番号（例 replace 1）、中止は cancel > ");
     const index = /^replace ([1-9]\d*)$/.exec(answer)?.[1];
-    if (!index || !candidates[Number(index) - 1]) throw new Stop("CANCELLED");
-    substitutions[a.id] = candidates[Number(index) - 1];
+    const selected = index && candidates[Number(index) - 1];
+    if (!selected) throw new Stop("CANCELLED");
+    substitutions[a.id] = selected.path;
+    reviewedReplacements[selected.path] = selected.sha256;
   }
   const optional = omitted.filter(a => !a.required);
   if (optional.length) await confirm(optional.map(label).join("\n")
-    + "\n【続行のみ】上記の任意素材を個別ファイルとして使わず続行しますか？ HTML内の要素は残ります。利用許諾・再配布の確認にはなりません。");
-  return { decisions, acceptedMissing: optional.map(a => a.id), assetReviews, substitutions, reviewedManifest: manifest };
+    + "\n【続行のみ】上記の任意素材を個別ファイルとして使わず続行しますか？ HTML・CSS 内の参照は残ります。利用許諾・再配布の確認にはなりません。");
+  return { decisions, acceptedMissing: optional.map(a => a.id), assetReviews, substitutions, reviewedReplacements,
+    reviewedManifest: manifest };
 }
 
 export async function runPipeline(command: CommandName, raw: unknown, io: PipelineIO) {
@@ -271,15 +291,15 @@ export async function runPipeline(command: CommandName, raw: unknown, io: Pipeli
   let started = 0;
   let timer: ReturnType<typeof setInterval> | undefined;
   const elapsed = () => Math.round(performance.now() - started);
-  function log(event: "start" | "elapsed" | "end") {
+  function log(event: "start" | "elapsed" | "end", preflight?: ValidationCheck) {
     if (!current) return;
-    const info = { step: current, event, elapsedMs: elapsed(), artifact };
+    const info = { step: current, event, elapsedMs: elapsed(), artifact, preflight };
     recordStep(runs, id, info);
     if (!waiting || event !== "elapsed") io.print({ runId: id, ...info });
   }
-  function finish() {
+  function finish(preflight?: ValidationCheck) {
     clearInterval(timer);
-    log("end");
+    log("end", preflight);
     current = undefined;
   }
   function step(name: PipelineStep) {
@@ -352,7 +372,7 @@ export async function runPipeline(command: CommandName, raw: unknown, io: Pipeli
     check();
     if (tokens.status === "failed" && !tokens.warnings.includes("NOT_PROVIDED")) throw new Stop("INTEGRITY");
     step("review");
-    const permissions = await review(manifest, ask, confirm, candidates);
+    const permissions = await review(manifest, ask, confirm, candidates, collected.embedded);
     let acceptedTokenReport;
     if (tokens.status !== "complete") {
       acceptedTokenReport = sha(readFileSync(join(screen.directory, "tokens.json")));
@@ -374,6 +394,7 @@ export async function runPipeline(command: CommandName, raw: unknown, io: Pipeli
         preflight: async () => {
           step("preflight");
           const result = await preflightValidation(validation);
+          finish(result);
           if (result.status !== "passed") throw new StageError(result.reason === "INVALID_PLAN" ? "INVALID_PLAN"
             : "ISOLATION_UNAVAILABLE", undefined, "VALIDATION");
         },
@@ -381,7 +402,12 @@ export async function runPipeline(command: CommandName, raw: unknown, io: Pipeli
           step("implementation-confirmation");
           return await ask("【実行承認】Codex " + plan.model + " (workspace-write) " + id +
             "\nアプリと確認済みのデザイン入力を送信します（採用 " + plan.downloadedAssets +
-            "、欠損・除外 " + plan.missingAssets + "）。利用枠・費用と送信を承認し、実行しますか？ [implement] ") === "implement";
+            "、欠損・除外 " + plan.missingAssets + "）。" +
+            "\n作業ディレクトリ外の読み取りを完全には制限できません。範囲外の書き込み拒否も保証できません。" +
+            "\nローカル設定や MCP が権限や通信に影響する可能性があります。子孫プロセスの終了も保証できません。" +
+            "\nモデルとの通信と、実装中に生成コードやコマンドが行う通信は別です。後者の遮断は保証できません。" +
+            "\n生成コードの検証は外部ネットワークを無効にした Docker 隔離環境で行います。" +
+            "\nこれらの制約、利用枠・費用と送信を承認し、実行しますか？ [implement] ") === "implement";
         },
         onStarting: () => step("implement"),
       });

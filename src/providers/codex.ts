@@ -159,7 +159,7 @@ export async function runCodex(input: CodexInput): Promise<CodexResult> {
   let validated: Awaited<ReturnType<typeof validateCodexPaths>>;
   try { validated = await validateCodexPaths(input); } catch { return result("INVALID_PATH"); }
   if (input.signal?.aborted) return result("CANCELLED");
-  // In 0.173.0 the root -a option is not propagated into exec; explicit config also disables auto-review.
+  // Request no escalation or automatic review. The CLI and local policy determine effective permissions.
   const args = ["-c", 'approval_policy="never"', "-c", 'approvals_reviewer="user"', "exec",
     "--sandbox", input.mode === "review" ? "read-only" : "workspace-write",
     "--ephemeral", "--color", "never", "--json"];
