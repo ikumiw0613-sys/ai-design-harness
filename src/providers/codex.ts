@@ -11,6 +11,7 @@ export type CodexInput = {
   executable: string;
   mode: "review" | "implement";
   imagePath?: string;
+  additionalImages?: string[];
   model?: string;
   timeoutMs: number;
   signal?: AbortSignal;
@@ -127,15 +128,21 @@ export async function validateCodexPaths(input: CodexInput) {
       throw new Error("INVALID_PATH");
     }
   }
-  let image: string | undefined;
-  if (input.imagePath) {
-    image = await realpath(input.imagePath);
-    // Codex treats commas in --image as a list separator; a single path must not become multiple attachments.
+  const images: string[] = [];
+  const extra = input.additionalImages ?? [];
+  if (!Array.isArray(extra) || extra.length > 2 || (extra.length && (!input.imagePath || input.mode !== "review"))) {
+    throw new Error("INVALID_PATH");
+  }
+  for (const path of input.imagePath ? [input.imagePath, ...extra] : []) {
+    if (!isAbsolute(path)) throw new Error("INVALID_PATH");
+    const image = await realpath(path);
+    // A comma in a path would let one attachment expand into several.
     if (/[\x00-\x1f,]/.test(image) || !within(cwd, image) || !(await stat(image)).isFile()) {
       throw new Error("INVALID_PATH");
     }
+    images.push(image);
   }
-  return { cwd, executable, image };
+  return { cwd, executable, image: images[0], images };
 }
 
 function childEnvironment() {
@@ -163,7 +170,7 @@ export async function runCodex(input: CodexInput): Promise<CodexResult> {
   const args = ["-c", 'approval_policy="never"', "-c", 'approvals_reviewer="user"', "exec",
     "--sandbox", input.mode === "review" ? "read-only" : "workspace-write",
     "--ephemeral", "--color", "never", "--json"];
-  if (validated.image) args.push("--image", validated.image);
+  for (const image of validated.images) args.push("--image", image);
   if (input.model) args.push("--model", input.model);
   args.push("-");
   let child: ReturnType<typeof spawn>;

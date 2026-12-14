@@ -19,7 +19,7 @@ export type PipelineIO = {
   ask?: (message: string) => Promise<string>;
 };
 type CommandName = "design-to-code" | "implement" | "status";
-const execution = z.strictObject({
+export const execution = z.strictObject({
   model: ImplementationOptions.shape.requestedModel,
   codexExecutable: z.string().min(1), dockerExecutable: z.string().min(1),
   imageId: z.string().regex(/^sha256:[a-f0-9]{64}$/),
@@ -33,7 +33,7 @@ const idOnly = z.strictObject({ run: RunId });
 const sha = (s: string | Buffer) => createHash("sha256").update(s).digest("hex");
 const fallback = "Recreate the selected Stitch design and preserve all existing functionality and data.";
 
-function executable(root: string, path: string, name: string) {
+export function executable(root: string, path: string, name: string) {
   if (!isAbsolute(path)) throw new Error("INVALID_PATH");
   const file = realpathSync(path);
   const rel = relative(root, file);

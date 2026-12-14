@@ -132,6 +132,7 @@ export const InputFile = z.strictObject({
 }).refine(f => f.mutable === (f.role === "implementation"));
 export type InputFile = z.infer<typeof InputFile>;
 export const InputManifest = z.strictObject({
+  parentRunId: RunId.optional(),
   validationPlan: z.literal("creative-gallery-v1").optional(),
   schemaVersion: z.literal(1), runId: RunId, target: InputPath, policy: z.literal("preserve"),
   files: z.array(InputFile).min(1).max(2048),

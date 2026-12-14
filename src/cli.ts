@@ -35,6 +35,14 @@ export async function runCli(argv: string[], io: PipelineIO) {
     .requiredOption("--run <id>", "prepared pipeline run ID"));
   const status = program.command("status").description("Read a pipeline record").requiredOption("--run <id>", "pipeline run ID");
   let code = 0;
+  executionOptions(program.command("improve").description("Review and improve a completed Gallery run once (--model selects the implementation model)")
+    .requiredOption("--run <id>", "completed parent run ID")
+    .requiredOption("--review-model <id>", "Codex model for both independent reviews")
+    .requiredOption("--capture-image-id <sha256>", "trusted local Gallery capture image ID"))
+    .allowExcessArguments(false).action(async options => {
+      const { improve } = await import("./pipeline/improve.js");
+      code = await improve(options, io);
+    });
   program.command("capture").description("Capture completed Gallery run before/after screenshots in Docker")
     .requiredOption("--run <id>", "completed pipeline run ID")
     .requiredOption("--docker-executable <path>", "absolute path of trusted Docker executable")

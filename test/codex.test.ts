@@ -229,6 +229,9 @@ describe("Codex CLI adapter", () => {
     const commaImage = join(cwd, "one,two.png");
     await writeFile(commaImage, "dummy");
     expect((await runCodex(input({ imagePath: commaImage }))).error).toBe("INVALID_PATH");
+    expect((await runCodex(input({ additionalImages: [commaImage] }))).error).toBe("INVALID_PATH");
+    expect((await runCodex(input({ additionalImages: [image, image, image] }))).error).toBe("INVALID_PATH");
+    expect((await runCodex(input({ mode: "implement", additionalImages: [image] }))).error).toBe("INVALID_PATH");
     expect(state.spawn).not.toHaveBeenCalled();
   });
 
@@ -239,6 +242,7 @@ describe("Codex CLI adapter", () => {
     const link = join(cwd, "escape");
     await symlink(outside, link, process.platform === "win32" ? "junction" : "dir");
     expect((await runCodex(input({ imagePath: join(link, "image.png") }))).error).toBe("INVALID_PATH");
+    expect((await runCodex(input({ additionalImages: [join(link, "image.png")] }))).error).toBe("INVALID_PATH");
     expect(state.spawn).not.toHaveBeenCalled();
   });
 

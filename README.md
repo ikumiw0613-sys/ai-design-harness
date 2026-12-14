@@ -60,3 +60,7 @@ GitHub Actions は Ubuntu と Windows でインストール、上記の検証、
 Stitch への接続には環境変数 `STITCH_API_KEY` が必要です。API キーは、シェルの環境変数や GitHub Actions の Secrets から渡してください。ローカルで保管する場合は Git 管理外の `.env.local` などを使い、コード、ログ、テストデータにキーを含めないでください。`.env.local` の値を CLI が自動で読み込む機能はありません。`.env.example` を追加する場合はダミー値のみを記載してください。
 
 ビルド出力は `dist/` に生成されます。実行成果物を保存するときは、Git 管理外の `artifacts/` または `runs/` を使用してください。
+
+## Gallery の視覚評価と改善
+
+`pnpm cli improve` は検証済みの親 run を再撮影し、独立した Codex 評価、子 run での修正と Docker 検証、再撮影と再評価を1回行います。[実行条件・評価形式・結果の読み方](docs/gallery-improve.md)を確認してください。

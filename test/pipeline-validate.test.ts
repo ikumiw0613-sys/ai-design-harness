@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
@@ -19,6 +19,7 @@ vi.mock("node:child_process", () => ({ spawn }));
 
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
 let base: string, template: string, root: string, runs: string, runId: string, run: string, app: string;
+let templateRunId: string;
 let isolation: { dockerExecutable: string; imageId: string };
 const options = () => ({ root, runId, isolation });
 const state = () => readRun(runs, runId);
@@ -48,7 +49,7 @@ beforeAll(async () => {
     assetReviews: [ownAsset("html", hash(html))],
     acceptedTokenReport: hash(readFileSync(join(design, "tokens.json"), "utf8")), request: "Gallery" });
   if (prepared.status !== "prepared") throw new Error("fixture failed");
-  runId = prepared.runId;
+  templateRunId = prepared.runId;
   const dockerExecutable = join(base, process.platform === "win32" ? "docker.exe" : "docker");
   writeFileSync(dockerExecutable, "", { mode: 0o700 });
   isolation = { dockerExecutable, imageId: "sha256:" + "a".repeat(64) };
@@ -78,6 +79,7 @@ function child(code: number | null | "wait" = 0, onStart?: (output: PassThrough)
 }
 
 beforeEach(() => {
+  runId = templateRunId;
   root = mkdtempSync(join(base, "case-"));
   cpSync(template, root, { recursive: true });
   runs = join(root, "runs/codex");
@@ -489,5 +491,122 @@ it.each(["server", "malformed", "viewport", "timeout", "cancel"])("fails safely 
   if (interrupted) {
     expect(spawn.mock.results[0].value.kill).toHaveBeenCalledWith("SIGKILL");
     expect("attempts" in report && report.attempts[0].termination).toBe("unconfirmed");
+  }
+});
+
+function inventory(dir: string) {
+  return readdirSync(dir, { recursive: true, withFileTypes: true }).filter(f => f.isFile())
+    .map(f => [join(f.parentPath, f.name), createHash("sha256").update(readFileSync(join(f.parentPath, f.name))).digest("hex")]);
+}
+
+it.each([
+  ["image", 3, "ROUND_LIMIT"], ["timeout", 1, "TIMEOUT"],
+  ["success", 3, "ROUND_LIMIT"], ["invalid", 1, "INVALID_EVALUATION"], ["sensitive", 1, "INVALID_EVALUATION"],
+  ["regression", 2, "VALIDATION"], ["implementation", 2, "PROCESS_FAILED"], ["cancel", 1, "CANCELLED"],
+  ["refuse", 0, "DECLINED"], ["refuse-write", 1, "DECLINED"], ["recapture", 2, "CAPTURE_SERVER"],
+  ["second-invalid", 3, "INVALID_EVALUATION"], ["tamper", 0, "INTEGRITY"], ["parent", 0, "INVALID_PARENT"],
+] as const)("improve CLI stops after one round or on %s", async (mode, total, reason) => {
+  if (mode === "image") {
+    const design = join(root, "artifacts/test");
+    const path = join(design, "asset-manifest.json");
+    const manifest = JSON.parse(readFileSync(path, "utf8"));
+    const png = Buffer.from(captureOutput().shots[0].png, "base64");
+    const sha256 = createHash("sha256").update(png).digest("hex");
+    manifest.screenshotPath = "screen.png";
+    manifest.assets.push({ ...manifest.assets[0], id: "preview", kind: "screenshot", localPath: "screen.png",
+      sourcePath: "home/screen.png", width: 1440, height: 900, mimeType: "image/png", sha256, sizeBytes: png.length });
+    writeFileSync(path, JSON.stringify(manifest));
+    writeFileSync(join(design, "screen.png"), png);
+    const staged = await prepareRun({ root, target: "gallery", designDirectory: "artifacts/test", request: "Gallery",
+      assetReviews: [ownAsset("html", manifest.assets[0].sha256), ownAsset("preview", sha256)],
+      acceptedTokenReport: hash(readFileSync(join(design, "tokens.json"), "utf8")) });
+    runId = staged.runId;
+    run = staged.directory;
+    app = join(run, "work/app");
+  }
+  await completedGallery();
+  if (mode === "parent") writeFileSync(join(app, "src/App.tsx"), "changed after validation");
+  const parent = inventory(run);
+  const original = inventory(join(root, "gallery"));
+  const codex = join(base, process.platform === "win32" ? "codex.exe" : "codex");
+  writeFileSync(codex, "", { mode: 0o700 });
+  const controller = new AbortController();
+  const print = vi.fn();
+  const modes: string[] = [];
+  const prompts: string[] = [];
+  const screenshot = JSON.stringify(captureOutput());
+  let captureCount = 0;
+  spawn.mockReset().mockImplementation((exe, args: string[], opts) => {
+    if (exe === isolation.dockerExecutable) {
+      if (args.includes("/opt/capture/run.mjs")) {
+        captureCount++;
+        return child(mode === "recapture" && captureCount === 3 ? 11 : 0, stream => stream.end(screenshot));
+      }
+      return child(mode === "regression" && !args.includes("preflight") ? 1 : 0);
+    }
+    const write = args.includes("workspace-write");
+    modes.push(args[args.indexOf("--sandbox") + 1]);
+    if (mode === "timeout") {
+      const waiting = child("wait", () => {
+        waiting.emit("spawn");
+        void vi.advanceTimersByTimeAsync(900001);
+      });
+      waiting.kill.mockImplementation(() => waiting.emit("close", null, "SIGTERM"));
+      return waiting;
+    }
+    const proc = child(write && mode === "implementation" ? 1 : 0, stream => {
+      proc.emit("spawn");
+      if (write) writeFileSync(join(opts.cwd, "app/src/styles.css"), "body { margin: 1rem }");
+      const invalid = mode === "invalid" || (mode === "second-invalid" && modes.length === 3);
+      const answer = write ? { substitutions: [] } : {
+        scores: { hierarchy: invalid ? 11 : 5, layout: modes.length === 1 ? 3 : 7,
+          consistency: 6, originality: 7, responsive: 5, fit: 5 },
+        findings: [{ criterion: "layout", problem: "狭い余白",
+          instruction: mode === "sensitive" ? "sk-" + "x".repeat(22) : "余白を広げる" }],
+      };
+      stream.end(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: JSON.stringify(answer) } })
+        + '\n{"type":"turn.completed","usage":{"input_tokens":10}}\n');
+      if (mode === "cancel") controller.abort();
+    });
+    proc.stdin.on("data", data => prompts.push(data.toString()));
+    return proc;
+  });
+  if (mode === "timeout") vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const code = await runCli(["improve", "--run", runId, "--model", "writer", "--review-model", "critic",
+    "--codex-executable", codex, "--docker-executable", isolation.dockerExecutable,
+    "--image-id", isolation.imageId, "--capture-image-id", "sha256:" + "b".repeat(64)],
+  { root, print, signal: controller.signal, ask: async message => {
+    if (mode === "tamper") {
+      const dir = join(root, "runs/improvements");
+      const file = readdirSync(dir, { recursive: true, encoding: "utf8" }).find(p => p.endsWith("after-mobile.png"))!;
+      writeFileSync(join(dir, file), "tampered");
+    }
+    if (mode === "refuse" || (mode === "refuse-write" && message.includes("[implement]"))) return "no";
+    return message.includes("[review]") ? "review" : "implement";
+  } });
+  const report = print.mock.calls.at(-1)![0];
+  expect(report).toMatchObject({ reason, parentRunId: runId, retainedRunId: runId });
+  expect(modes).toEqual(["read-only", "workspace-write", "read-only"].slice(0, total));
+  expect(code).toBe(reason === "ROUND_LIMIT" ? 0 : ["DECLINED", "CANCELLED"].includes(reason) ? 130 : 1);
+  expect(inventory(run)).toEqual(parent);
+  expect(inventory(join(root, "gallery"))).toEqual(original);
+  const dir = join(root, report.directory);
+  expect(JSON.parse(readFileSync(join(dir, "result.json"), "utf8"))).toEqual(JSON.parse(JSON.stringify(report)));
+  if (total < 2 && mode !== "refuse-write") expect(readdirSync(runs)).toEqual([runId]);
+  if (mode === "success" || mode === "image") {
+    expect(report).toMatchObject({ comparison: mode === "image" ? "image" : "html", delta: { layout: 4 }, status: "completed" });
+    expect(report.calls.map((c: {usage: {inputTokens: number}}) => c.usage.inputTokens)).toEqual([10, 10, 10]);
+    const childDir = join(runs, report.childRunId);
+    expect(readRun(runs, report.childRunId).status).toBe("completed");
+    expect(JSON.parse(readFileSync(join(childDir, "input-manifest.json"), "utf8")).parentRunId).toBe(runId);
+    expect(readFileSync(join(childDir, "baseline/app/src/App.tsx"))).toEqual(readFileSync(join(app, "src/App.tsx")));
+    expect(readFileSync(join(childDir, "changes.patch"), "utf8")).toContain("margin: 1rem");
+    expect(captureCount).toBe(4);
+    expect(prompts[0]).toContain(mode === "image" ? "Image 3" : "No target screenshot");
+    expect(prompts[1]).toContain("余白を広げる");
+    expect(prompts[2]).toEqual(prompts[0]);
+    const reviews = spawn.mock.calls.filter(([exe, args]) => exe === codex && args.includes("read-only"));
+    expect(reviews[0][2].cwd).not.toBe(reviews[1][2].cwd);
+    for (const [, args] of reviews) expect(args.filter((a: string) => a === "--image")).toHaveLength(mode === "image" ? 3 : 2);
   }
 });
