@@ -40,6 +40,10 @@ node dist/cli.js design-to-code --target examples/gallery --project-id PROJECT_I
 
 モデルとの通信と生成コードの通信は別です。実装後のテスト・型検査・ビルドは外部ネットワークを無効にした Docker で行います。この隔離は Codex の実装中には適用されません。機密情報にアクセスできない検証環境を用意し、[権限の制約とダミーファイルによる確認手順](docs/codex-integration.md)を確認してください。
 
+## Gallery の画面取得
+
+検証済みの run は独立コマンド `pnpm cli capture` で変更前後のデスクトップ・モバイル画像を取得できます。[撮影イメージの準備・実行例・出力形式](docs/gallery-capture.md)を参照してください。
+
 ## 開発時の検証
 
 ```sh

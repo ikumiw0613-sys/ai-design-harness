@@ -35,6 +35,17 @@ export async function runCli(argv: string[], io: PipelineIO) {
     .requiredOption("--run <id>", "prepared pipeline run ID"));
   const status = program.command("status").description("Read a pipeline record").requiredOption("--run <id>", "pipeline run ID");
   let code = 0;
+  program.command("capture").description("Capture completed Gallery run before/after screenshots in Docker")
+    .requiredOption("--run <id>", "completed pipeline run ID")
+    .requiredOption("--docker-executable <path>", "absolute path of trusted Docker executable")
+    .requiredOption("--image-id <sha256>", "trusted local Gallery capture image ID")
+    .allowExcessArguments(false).action(async options => {
+      const { captureRun } = await import("./pipeline/capture.js");
+      const result = await captureRun({ root: io.root, runId: options.run, signal: io.signal,
+        isolation: { dockerExecutable: options.dockerExecutable, imageId: options.imageId } });
+      io.print(result);
+      code = result.status === "captured" ? 0 : result.status === "cancelled" ? 130 : 1;
+    });
   for (const command of [design, implement, status]) {
     command.allowExcessArguments(false).action(async () => {
       const { runPipeline } = await import("./pipeline/run.js");
@@ -56,6 +67,7 @@ if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToP
   const controller = new AbortController();
   const cancel = () => controller.abort();
   process.on("SIGINT", cancel);
+  process.on("SIGTERM", cancel);
   const signal = controller.signal;
   const ask = process.stdin.isTTY && process.stderr.isTTY ? async (message: string) => {
     const reader = createInterface({ input: process.stdin, output: process.stderr });
@@ -70,4 +82,5 @@ if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToP
     root: process.cwd(), signal, ask, print: message => console.log(JSON.stringify(message)),
   });
   process.off("SIGINT", cancel);
+  process.off("SIGTERM", cancel);
 }

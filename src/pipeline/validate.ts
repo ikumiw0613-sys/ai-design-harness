@@ -37,7 +37,7 @@ function hunk(before: string, after: string) {
     + emit(" ", leading) + emit("-", left) + emit("+", right) + emit(" ", trailing);
 }
 
-function diff(before: Snapshot, after: Snapshot) {
+export function diff(before: Snapshot, after: Snapshot) {
   const changes: FileChange[] = [];
   let patch = "", bytes = 0, limited = false;
   for (const path of [...new Set([...before.keys(), ...after.keys()])].sort()) {
@@ -77,7 +77,7 @@ const tools = {
   typecheck: ["typescript/bin/tsc", "--noEmit"],
   build: ["vite/bin/vite.js", "build"],
 };
-function galleryPlan(manifest: InputManifest, files: Snapshot) {
+export function galleryPlan(manifest: InputManifest, files: Snapshot) {
   if (manifest.validationPlan !== "creative-gallery-v1" || [...files.values()].some(f => f.sensitive)) return false;
   for (const entry of manifest.files) {
     if (entry.role === "protected" && entry.path.startsWith("work/app/")
@@ -211,18 +211,21 @@ async function stopContainer(runtime: Runtime, name: string, owner: string): Pro
   return id ? "STILL_ACTIVE" : "NOT_OBSERVED";
 }
 
-function execute(runtime: Runtime, step: Step | "preflight", payload: string, signal?: AbortSignal) {
+type CaptureOutput = { conditions: string; chunks: Buffer[] };
+function execute(runtime: Runtime, step: Step | "preflight" | "capture", payload: string, signal?: AbortSignal,
+  capture?: CaptureOutput) {
   return new Promise<ValidationCheck>(resolve => {
     const name = "gallery-" + randomUUID();
     const owner = runtime.runId + "." + step + "." + randomUUID();
     const { exe, prefix, image, cwd, env } = runtime;
-    const args = [...prefix, "run", "--rm", "--name", name, "--label", ownerLabel + "=" + owner,
+    const args = [...prefix, "run", "--rm", ...(capture ? ["--init"] : []), "--name", name, "--label", ownerLabel + "=" + owner,
       "--pull=never", "--network=none", "--read-only",
       "--cap-drop=ALL", "--security-opt=no-new-privileges", "--user=10001:10001", "--pids-limit=128",
       "--memory=1g", "--cpus=2", "--log-driver=none", "--tmpfs=/tmp:rw,nosuid,nodev,size=128m,mode=1777",
       "--tmpfs=/opt/gallery/app:rw,nosuid,nodev,size=256m,mode=1777", "--workdir=/opt/gallery/app",
       "--entrypoint=/usr/local/bin/node", "-i", image, "-e", bootstrap,
-      ...(step === "preflight"
+      ...(step === "capture" ? ["/opt/capture/run.mjs", capture!.conditions]
+        : step === "preflight"
         ? ["preflight", ...steps.map(key => "/opt/gallery/node_modules/" + tools[key][0])]
         : ["/opt/gallery/node_modules/" + tools[step][0], ...tools[step].slice(1)])];
     const start = performance.now();
@@ -231,7 +234,7 @@ function execute(runtime: Runtime, step: Step | "preflight", payload: string, si
     catch { resolve(notStarted("ISOLATION_UNAVAILABLE")); return; }
     let settled = false, exited = false, bytes = 0;
     const cancel = () => stop("CANCELLED");
-    const timer = setTimeout(() => stop("TIMEOUT"), 180000);
+    const timer = setTimeout(() => stop("TIMEOUT"), capture ? 90000 : 180000);
     function claim() {
       if (settled) return false;
       settled = true;
@@ -272,7 +275,8 @@ function execute(runtime: Runtime, step: Step | "preflight", payload: string, si
     for (const stream of [child.stdout, child.stderr]) {
       stream.on("data", (chunk: Buffer) => {
         bytes += chunk.length;
-        if (bytes > 1024 * 1024) stop("OUTPUT_LIMIT");
+        if (bytes > (capture ? 16 : 1) * 1024 * 1024) stop("OUTPUT_LIMIT");
+        else if (capture && stream === child.stdout && !settled) capture.chunks.push(chunk);
       });
       stream.on("error", () => stop("PROCESS_FAILED"));
     }
@@ -281,6 +285,22 @@ function execute(runtime: Runtime, step: Step | "preflight", payload: string, si
     if (signal?.aborted) cancel();
     else child.stdin.end(payload);
   });
+}
+
+// Reuse the validation container lifecycle, including ownership checks on interruption.
+export function captureContainer(root: string, dir: string, isolation: Isolation) {
+  const runtime = docker(root, dir, isolation);
+  if (!runtime) return;
+  return async (files: Snapshot, conditions: string, signal?: AbortSignal) => {
+    const chunks: Buffer[] = [];
+    const check = signal?.aborted ? notStarted("CANCELLED")
+      : await execute(runtime, "capture", payloadFor(files), signal, { conditions, chunks });
+    return { check, output: Buffer.concat(chunks).toString("utf8") };
+  };
+}
+
+function payloadFor(snapshot: Snapshot) {
+  return JSON.stringify([...snapshot].map(([path, file]) => [path, file.bytes.toString("base64")]));
 }
 
 // Exercise the same isolated runtime before spending inference quota. Send only
@@ -353,7 +373,7 @@ export async function validateRun({ root, runId, isolation, signal }: Options) {
     if (!runtime) checks.test = notStarted("ISOLATION_UNAVAILABLE");
     else {
       // Freeze one bounded snapshot. Each step gets a fresh disposable filesystem.
-      const payload = JSON.stringify([...snapshot].map(([path, file]) => [path, file.bytes.toString("base64")]));
+      const payload = payloadFor(snapshot);
       for (const step of steps) {
         checks[step] = signal?.aborted ? notStarted("CANCELLED") : await execute(runtime, step, payload, signal);
         const original = integrity("original");

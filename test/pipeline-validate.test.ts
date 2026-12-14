@@ -9,6 +9,9 @@ import { ownAsset } from "./asset-review.js";
 import { prepareRun } from "../src/pipeline/stage.js";
 import { extractDesignTokens } from "../src/pipeline/tokens.js";
 import { PipelineResult, ValidationCheck } from "../src/pipeline/schema.js";
+import { crc32, deflateSync } from "node:zlib";
+import { runCli } from "../src/cli.js";
+import { captureRun } from "../src/pipeline/capture.js";
 import { validateRun } from "../src/pipeline/validate.js";
 
 const spawn = vi.hoisted(() => vi.fn());
@@ -388,4 +391,103 @@ it("defaults to not-run without a trusted isolation profile", async () => {
   expect((await validateRun({ root, runId })).status).toBe("failed");
   expect(state().result?.validation?.checks.test.reason).toBe("ISOLATION_UNAVAILABLE");
   expect(spawn).not.toHaveBeenCalled();
+});
+
+function captureOutput() {
+  function int(value: number) {
+    const bytes = Buffer.alloc(4);
+    bytes.writeUInt32BE(value);
+    return bytes;
+  }
+  function chunk(type: string, bytes: Buffer) {
+    const content = Buffer.concat([Buffer.from(type), bytes]);
+    return Buffer.concat([int(bytes.length), content, int(crc32(content))]);
+  }
+  function frame(name: string, width: number, height: number) {
+    const png = Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"),
+      chunk("IHDR", Buffer.concat([int(width), int(height), Buffer.from([8, 0, 0, 0, 0])])),
+      chunk("IDAT", deflateSync(Buffer.alloc((width + 1) * height))), chunk("IEND", Buffer.alloc(0))]);
+    return { name, png: png.toString("base64"),
+      checks: { javascriptErrors: 1, pageErrors: 2, brokenImages: 3, horizontalOverflow: name === "mobile" } };
+  }
+  return { chromium: "140.0.0.0", shots: [frame("desktop", 1440, 900), frame("mobile", 390, 844)] };
+}
+
+async function completedGallery() {
+  start();
+  writeFileSync(join(app, "src/App.tsx"), "export default function App(){ return null }");
+  expect((await validateRun(options())).status).toBe("completed");
+  const output = JSON.stringify(captureOutput());
+  spawn.mockReset().mockImplementation(() => child(0, stream => stream.end(output)));
+}
+
+it("captures a completed run via the CLI in separate isolated containers without changing the app or journal", async () => {
+  const original = readFileSync(join(root, "gallery/src/App.tsx"));
+  await completedGallery();
+  const result = readFileSync(join(run, "result.json"));
+  const progress = readFileSync(join(run, "progress.jsonl"));
+  const print = vi.fn();
+  expect(await runCli(["capture", "--run", runId, "--docker-executable", isolation.dockerExecutable,
+    "--image-id", isolation.imageId], { root, signal: new AbortController().signal, print })).toBe(0);
+  const report = print.mock.calls[0][0];
+  expect(report.status).toBe("captured");
+  expect(report.conditions.viewports).toEqual([{ name: "desktop", width: 1440, height: 900 },
+    { name: "mobile", width: 390, height: 844 }]);
+  expect(spawn).toHaveBeenCalledTimes(2);
+  for (const [, args] of spawn.mock.calls) {
+    expect(args).toEqual(expect.arrayContaining(["--network=none", "--read-only", "--init", "--user=10001:10001",
+      "--pull=never", "--cap-drop=ALL", "--rm", "/opt/capture/run.mjs", JSON.stringify(report.conditions)]));
+    expect(args).not.toContain("--mount");
+  }
+  const saved = join(root, report.directory);
+  expect(JSON.parse(readFileSync(join(saved, "capture.json"), "utf8"))).toEqual(report);
+  for (const phase of ["before", "after"]) {
+    for (const view of report.conditions.viewports) {
+      const file = phase + "-" + view.name + ".png";
+      const png = readFileSync(join(saved, file));
+      expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([view.width, view.height]);
+      expect(report.shots).toContainEqual({ file, sha256: createHash("sha256").update(png).digest("hex"),
+        checks: { javascriptErrors: 1, pageErrors: 2, brokenImages: 3, horizontalOverflow: view.name === "mobile" } });
+    }
+  }
+  const repeat = await captureRun(options());
+  expect(repeat.status).toBe("captured");
+  expect("directory" in repeat && repeat.directory).not.toBe(report.directory);
+  expect(readFileSync(join(root, "gallery/src/App.tsx"))).toEqual(original);
+  expect(readFileSync(join(run, "result.json"))).toEqual(result);
+  expect(readFileSync(join(run, "progress.jsonl"))).toEqual(progress);
+});
+
+it("refuses unvalidated or changed capture inputs", async () => {
+  expect((await captureRun(options())).status).toBe("failed");
+  expect(spawn).not.toHaveBeenCalled();
+  await completedGallery();
+  writeFileSync(join(app, "src/App.tsx"), "changed again");
+  expect((await captureRun(options())).status).toBe("failed");
+  expect(spawn).not.toHaveBeenCalled();
+});
+
+it.each(["server", "malformed", "viewport", "timeout", "cancel"])("fails safely on capture %s", async mode => {
+  await completedGallery();
+  const controller = new AbortController();
+  const interrupted = mode === "timeout" || mode === "cancel";
+  const output = captureOutput();
+  output.shots.reverse();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  spawn.mockImplementationOnce(() => child(interrupted ? "wait" : mode === "server" ? 11 : 0, stream => {
+    if (mode === "cancel") controller.abort();
+    else if (!interrupted) stream.end(mode === "viewport" ? JSON.stringify(output) : "private-error");
+  })).mockImplementation(() => child(0));
+  const pending = captureRun({ ...options(), signal: controller.signal });
+  await vi.runAllTimersAsync();
+  const report = await pending;
+  expect(report.status).toBe(mode === "cancel" ? "cancelled" : "failed");
+  expect(report.reason).toBe(({ server: "SERVER", malformed: "INVALID_CAPTURE", viewport: "INVALID_CAPTURE",
+    timeout: "TIMEOUT", cancel: "CANCELLED" })[mode]);
+  expect(JSON.stringify(report)).not.toContain("private-error");
+  expect(spawn.mock.calls.filter(([, args]) => args.includes("run"))).toHaveLength(1);
+  if (interrupted) {
+    expect(spawn.mock.results[0].value.kill).toHaveBeenCalledWith("SIGKILL");
+    expect("attempts" in report && report.attempts[0].termination).toBe("unconfirmed");
+  }
 });
