@@ -1,0 +1,6 @@
+{
+  "name": "gallery-capture",
+  "private": true,
+  "packageManager": "pnpm@9.15.9",
+  "dependencies": { "playwright-core": "1.66.0" }
+}
