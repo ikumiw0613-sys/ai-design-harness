@@ -63,7 +63,8 @@ export async function acquireScreen(
     const code = reason === "AMBIGUOUS_NEW_SCREENS" ? "AMBIGUOUS"
       : reason === "SCREEN_CONFIRMATION_REQUIRED" ? "CONFIRMATION_REQUIRED"
       : error.code === "SESSION" || error.code === "QUOTA" ? "REQUEST" : error.code;
+    const sizeLimit = error.code === "RESPONSE" && reason?.endsWith("_LIMIT");
     return { status: code === "PENDING" ? "pending" : "failed",
-      error: PhaseError.parse({ phase: "fetching", code }), run: error.details.run };
+      error: PhaseError.parse({ phase: "fetching", code, ...(sizeLimit && { reason: "LIMIT" }) }), run: error.details.run };
   }
 }

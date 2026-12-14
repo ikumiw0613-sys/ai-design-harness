@@ -12,6 +12,7 @@ type Reason = NonNullable<ValidationCheck["reason"]>;
 const steps = ["test", "typecheck", "build"] as const;
 type Step = typeof steps[number];
 const notRun = (reason: Reason): ValidationCheck => ({ status: "not-run", reason, elapsedMs: 0, exitCode: null });
+const notStarted = (reason: Reason): ValidationCheck => ({ ...notRun(reason), termination: "not-started" });
 const elapsed = (start: number) => Math.round(performance.now() - start);
 
 // One bounded unified hunk, trimming identical prefix and suffix lines.
@@ -140,15 +141,83 @@ function docker(root: string, dir: string, isolation?: Isolation, preflight = fa
     mkdirSync(cwd, { mode: 0o700 });
     const host = process.platform === "win32" ? "npipe:////./pipe/docker_engine" : "unix:///var/run/docker.sock";
     const env = process.platform === "win32" ? { SystemRoot: process.env.SystemRoot } : {};
-    return { exe, cwd, env, prefix: ["--config", cwd, "--host", host], image: isolation.imageId };
+    return { exe, cwd, env, runId: basename(dir), prefix: ["--config", cwd, "--host", host], image: isolation.imageId };
   } catch { return; }
 }
 
-function execute(runtime: NonNullable<ReturnType<typeof docker>>, step: Step | "preflight", payload: string, signal?: AbortSignal) {
+type Runtime = NonNullable<ReturnType<typeof docker>>;
+type StopFailure = NonNullable<ValidationCheck["terminationReason"]>;
+const ownerLabel = "ai-design-harness.validation";
+
+// Bound the Docker client itself, even if it never reports exit after a signal.
+function control(runtime: Runtime, args: string[]) {
+  const { exe, prefix, cwd, env } = runtime;
+  return new Promise<string | undefined>(resolve => {
+    const proc = spawn(exe, [...prefix, ...args], { cwd, env, shell: false, windowsHide: true,
+      stdio: ["ignore", "pipe", "ignore"] });
+    let output = "", done = false;
+    const timer = setTimeout(() => finish(), 2000);
+    function finish(code?: number | null) {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (code === undefined) {
+        try { proc.kill("SIGKILL"); } catch { /* no reliable status */ }
+        proc.stdout.destroy();
+        proc.unref?.();
+      }
+      resolve(code === 0 ? output.trim() : undefined);
+    }
+    proc.once("error", () => finish());
+    proc.once("close", finish);
+    proc.stdout.on("error", () => finish());
+    proc.stdout.on("data", (chunk: Buffer) => {
+      if (output.length + chunk.length > 4096) finish();
+      else output += chunk.toString("utf8");
+    });
+  }).catch(() => undefined);
+}
+
+async function stopContainer(runtime: Runtime, name: string, owner: string): Promise<StopFailure | undefined> {
+  // A successful empty listing is distinct from a daemon error. During startup
+  // absence alone cannot rule out a late create/start request.
+  const query = ["container", "ls", "--all", "--no-trunc", "--filter", "label=" + ownerLabel + "=" + owner,
+    "--format", '{{.ID}} {{.Names}} {{.State}} {{.Label "' + ownerLabel + '"}}'];
+  let id: string | undefined;
+  let killRequested = false;
+  // Four startup observations, at most one kill and two final observations.
+  let remaining = 4;
+  while (remaining-- > 0) {
+    const row = await control(runtime, query);
+    if (row === undefined) return "STATE_UNAVAILABLE";
+    if (!row) {
+      if (killRequested) return;
+    } else {
+      const [found, actualName, state, actualOwner, extra] = row.split(/\s+/);
+      if (extra || !/^[a-f0-9]{64}$/.test(found) || actualName !== name || actualOwner !== owner
+        || (id && id !== found)) return "IDENTITY_MISMATCH";
+      id = found;
+      if (state === "exited") return;
+      if (state === "running" && !killRequested) {
+        killRequested = true;
+        // The process may exit independently. Always recheck, even if kill failed.
+        await control(runtime, ["kill", id]);
+        remaining = 2;
+        continue;
+      }
+    }
+    if (remaining) await new Promise<void>(resolve => setTimeout(resolve, 250));
+  }
+  return id ? "STILL_ACTIVE" : "NOT_OBSERVED";
+}
+
+function execute(runtime: Runtime, step: Step | "preflight", payload: string, signal?: AbortSignal) {
   return new Promise<ValidationCheck>(resolve => {
     const name = "gallery-" + randomUUID();
+    const owner = runtime.runId + "." + step + "." + randomUUID();
     const { exe, prefix, image, cwd, env } = runtime;
-    const args = [...prefix, "run", "--rm", "--name", name, "--pull=never", "--network=none", "--read-only",
+    const args = [...prefix, "run", "--rm", "--name", name, "--label", ownerLabel + "=" + owner,
+      "--pull=never", "--network=none", "--read-only",
       "--cap-drop=ALL", "--security-opt=no-new-privileges", "--user=10001:10001", "--pids-limit=128",
       "--memory=1g", "--cpus=2", "--log-driver=none", "--tmpfs=/tmp:rw,nosuid,nodev,size=128m,mode=1777",
       "--tmpfs=/opt/gallery/app:rw,nosuid,nodev,size=256m,mode=1777", "--workdir=/opt/gallery/app",
@@ -159,30 +228,47 @@ function execute(runtime: NonNullable<ReturnType<typeof docker>>, step: Step | "
     const start = performance.now();
     let child: ChildProcessWithoutNullStreams;
     try { child = spawn(exe, args, { cwd, env, shell: false, windowsHide: true, stdio: "pipe" }); }
-    catch { resolve(notRun("ISOLATION_UNAVAILABLE")); return; }
-    let stopped: Reason | undefined, bytes = 0;
-    const stop = (reason: Reason) => {
-      if (stopped) return;
-      stopped = reason;
-      try { child.kill("SIGKILL"); } catch { /* best effort */ }
-      try {
-        spawn(exe, [...prefix, "kill", name], { cwd, env, shell: false, windowsHide: true,
-          stdio: "ignore", timeout: 5000 }).on("error", () => {});
-      } catch { /* the container may already have exited */ }
-      finish(null);
-    };
+    catch { resolve(notStarted("ISOLATION_UNAVAILABLE")); return; }
+    let settled = false, exited = false, bytes = 0;
     const cancel = () => stop("CANCELLED");
     const timer = setTimeout(() => stop("TIMEOUT"), 180000);
-    function finish(exitCode: number | null) {
+    function claim() {
+      if (settled) return false;
+      settled = true;
       clearTimeout(timer);
       signal?.removeEventListener("abort", cancel);
-      const reason = stopped ?? (exitCode === 0 ? undefined : exitCode === 124 ? "TIMEOUT"
-        : exitCode !== null && [125, 126, 127].includes(exitCode) ? "ISOLATION_UNAVAILABLE" : "PROCESS_FAILED");
-      resolve({ elapsedMs: elapsed(start), exitCode, reason, status: !reason ? "passed"
-        : reason === "CANCELLED" ? "cancelled" : reason === "ISOLATION_UNAVAILABLE" ? "not-run" : "failed" });
+      return true;
     }
-    child.once("error", () => { stopped = "ISOLATION_UNAVAILABLE"; finish(null); });
-    child.once("close", finish);
+    function stop(reason: Reason, exitCode: number | null = null) {
+      if (!claim()) return;
+      if (!exited) {
+        try { child.kill("SIGKILL"); } catch { /* still check the container */ }
+      }
+      void stopContainer(runtime, name, owner).catch(() => "STATE_UNAVAILABLE" as const).then(failure => {
+        child.stdin.destroy();
+        child.stdout.destroy();
+        child.stderr.destroy();
+        if (!exited) child.unref?.();
+        const terminationReason = failure ?? (exited ? undefined : "CLI_UNCONFIRMED");
+        resolve({ elapsedMs: elapsed(start), exitCode, reason, status: reason === "CANCELLED" ? "cancelled" : "failed",
+          termination: terminationReason ? "unconfirmed" : "confirmed", terminationReason });
+      });
+    }
+    child.once("exit", () => { exited = true; });
+    child.once("error", () => {
+      if (child.pid !== undefined) stop("PROCESS_FAILED");
+      else if (claim()) resolve(notStarted("ISOLATION_UNAVAILABLE"));
+    });
+    child.once("close", exitCode => {
+      exited = true;
+      if (exitCode === null) return stop("PROCESS_FAILED");
+      if (exitCode === 124) return stop("TIMEOUT", exitCode);
+      if (!claim()) return;
+      const reason = exitCode === 0 ? undefined
+        : [125, 126, 127].includes(exitCode) ? "ISOLATION_UNAVAILABLE" : "PROCESS_FAILED";
+      resolve({ elapsedMs: elapsed(start), exitCode, reason, status: !reason ? "passed"
+        : reason === "ISOLATION_UNAVAILABLE" ? "not-run" : "failed" });
+    });
     for (const stream of [child.stdout, child.stderr]) {
       stream.on("data", (chunk: Buffer) => {
         bytes += chunk.length;
@@ -203,10 +289,10 @@ export async function preflightValidation({ root, runId, isolation, signal }: Op
   const manifest = verifyInputs(root, runId);
   const dir = join(root, "runs/codex", runId);
   const files = appSnapshot(dir, "work/app");
-  if (!galleryPlan(manifest, files)) return notRun("INVALID_PLAN");
+  if (!galleryPlan(manifest, files)) return notStarted("INVALID_PLAN");
   const runtime = docker(root, dir, isolation, true);
-  if (!runtime) return notRun("ISOLATION_UNAVAILABLE");
-  if (signal?.aborted) return notRun("CANCELLED");
+  if (!runtime) return notStarted("ISOLATION_UNAVAILABLE");
+  if (signal?.aborted) return notStarted("CANCELLED");
   const lock = files.get("pnpm-lock.yaml")!;
   return execute(runtime, "preflight", JSON.stringify([["pnpm-lock.yaml", lock.bytes.toString("base64")]]), signal);
 }
@@ -259,17 +345,17 @@ export async function validateRun({ root, runId, isolation, signal }: Options) {
   if (!initial || !manifest || !snapshot || checks.protected.status !== "passed" || checks.diff.status !== "passed") {
     checks.test = notRun(checks.diff.reason ?? "INTEGRITY");
   } else if (!galleryPlan(manifest, snapshot)) {
-    checks.test = notRun("INVALID_PLAN");
+    checks.test = notStarted("INVALID_PLAN");
   } else if (signal?.aborted) {
-    checks.test = notRun("CANCELLED");
+    checks.test = notStarted("CANCELLED");
   } else {
     const runtime = docker(workspace, dir, isolation);
-    if (!runtime) checks.test = notRun("ISOLATION_UNAVAILABLE");
+    if (!runtime) checks.test = notStarted("ISOLATION_UNAVAILABLE");
     else {
       // Freeze one bounded snapshot. Each step gets a fresh disposable filesystem.
       const payload = JSON.stringify([...snapshot].map(([path, file]) => [path, file.bytes.toString("base64")]));
       for (const step of steps) {
-        checks[step] = signal?.aborted ? notRun("CANCELLED") : await execute(runtime, step, payload, signal);
+        checks[step] = signal?.aborted ? notStarted("CANCELLED") : await execute(runtime, step, payload, signal);
         const original = integrity("original");
         const protectedInputs = integrity("protected");
         if (!original || !protectedInputs || checks[step].status !== "passed") break;
@@ -299,5 +385,6 @@ export async function validateRun({ root, runId, isolation, signal }: Options) {
       ? failure.reason : "VALIDATION";
     return transition(runs, runId, "validating", { ...result, status: "failed", error: { phase: "validating", code } });
   }
-  return transition(runs, runId, "validating", { ...result, status: "completed" });
+  return transition(runs, runId, "validating", { ...result, status: "completed",
+    warnings: changes.length === 0 ? ["NO_CHANGES"] : undefined });
 }

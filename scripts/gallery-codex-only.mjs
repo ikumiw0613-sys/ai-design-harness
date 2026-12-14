@@ -1,9 +1,8 @@
 import { createHash } from "node:crypto";
 import { cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, writeFile } from "node:fs/promises";
-import { spawnSync } from "node:child_process";
 import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { runCodex } from "../src/providers/codex.ts";
+import { legacyNotice, mockImplementationResult, rejectLegacyExecution } from "./gallery-design.mjs";
 
 const workspace = fileURLToPath(new URL("../", import.meta.url));
 const skip = new Set(["node_modules", "dist", ".git", "coverage", ".vitest"]);
@@ -81,7 +80,8 @@ export async function prepareSolo(root) {
   return run;
 }
 
-export async function implementSolo(root, name, executable, runner = runCodex) {
+export async function implementSolo(root, name, executable, mockResult) {
+  const result = mockImplementationResult(mockResult);
   if (!isAbsolute(executable)) throw new Error("INVALID_ARGUMENTS");
   const paths = await runPaths(root, name);
   const manifest = JSON.parse(await readFile(join(paths.run, "experiment.json"), "utf8"));
@@ -91,19 +91,20 @@ export async function implementSolo(root, name, executable, runner = runCodex) {
   // The adapter prepends this notice to the prompt; fail closed if its implementation changes.
   const adapter = await readFile(join(paths.root, "src", "providers", "codex.ts"), "utf8");
   if (!adapter.includes(JSON.stringify(notice))) throw new Error("ADAPTER_NOTICE_CHANGED");
-  const path = join(paths.run, "execution.json");
-  const record = { startedAt: new Date().toISOString(), status: "started", prompt: notice + prompt,
+  const path = join(paths.run, "mock-execution.json");
+  const record = { startedAt: new Date().toISOString(), prompt: notice + prompt,
     initialCodeSha256: manifest.baselineSha256, model: "default; actual model unverified",
     reasoning: "default; actual setting unverified", timeoutMs: 900_000, imageAttached: false };
-  await writeFile(path, JSON.stringify(record, null, 2) + "\n", { flag: "wx" });
-  const result = await runner({ prompt, allowedRoot: paths.root, workingDirectory: paths.work, executable,
-    mode: "implement", timeoutMs: 900_000 });
-  await writeFile(path, JSON.stringify({ ...record, finishedAt: new Date().toISOString(), status: result.status,
-    elapsedMs: result.elapsedMs, exitCode: result.exitCode, error: result.error, termination: result.termination }, null, 2) + "\n");
-  return result;
+  const input = { prompt, allowedRoot: paths.root, workingDirectory: paths.work, executable,
+    mode: "implement", timeoutMs: 900_000 };
+  await writeFile(path, JSON.stringify({ ...record, mock: true, finishedAt: new Date().toISOString(), status: result.status,
+    elapsedMs: result.elapsedMs, exitCode: result.exitCode, error: result.error, termination: result.termination }, null, 2) + "\n", { flag: "wx" });
+  return { input, result };
 }
 
-export async function verifySolo(root, name, execute = spawnSync) {
+export async function verifySolo(root, name, mockResults) {
+  if (!Array.isArray(mockResults)) throw new Error(legacyNotice);
+  const results = structuredClone(mockResults);
   const paths = await runPaths(root, name);
   const before = await snapshot(paths.baseline), after = await snapshot(paths.gallery);
   const manifest = JSON.parse(await readFile(join(paths.run, "experiment.json"), "utf8"));
@@ -119,37 +120,32 @@ export async function verifySolo(root, name, execute = spawnSync) {
     typecheck: [[join(nodeModules, "typescript", "bin", "tsc"), "--noEmit"]],
     build: [[join(nodeModules, "typescript", "bin", "tsc"), "--noEmit"], [join(nodeModules, "vite", "bin", "vite.js"), "build"]],
   };
-  const outputPath = join(paths.run, "verification.json");
-  await writeFile(outputPath, JSON.stringify({ status: "started", executionStatus }) + "\n", { flag: "wx" });
+  const outputPath = join(paths.run, "mock-verification.json");
+  const invocations = [];
   const checks = {};
   for (const [name, commands] of Object.entries(steps)) {
     const codes = [];
     for (const args of commands) {
-      const result = execute(process.execPath, args, { cwd: paths.gallery, stdio: "ignore", timeout: 180_000 });
+      invocations.push({ executable: process.execPath, args, cwd: paths.gallery, stdio: "ignore", timeout: 180_000 });
+      const result = results.shift();
+      if (!result || (result.status !== null && !Number.isInteger(result.status))) throw new Error("INVALID_MOCK_RESULT");
       codes.push(result.error || result.status === null ? null : result.status);
       if (codes.at(-1) !== 0) break;
     }
     checks[name] = { status: codes.every((code) => code === 0) ? "passed" : "failed", exitCodes: codes };
   }
-  const record = { checkedAt: new Date().toISOString(), executionStatus, changedFiles, checks };
-  await writeFile(outputPath, JSON.stringify(record, null, 2) + "\n");
-  return record;
+  const record = { mock: true, checkedAt: new Date().toISOString(), executionStatus, changedFiles, checks };
+  await writeFile(outputPath, JSON.stringify(record, null, 2) + "\n", { flag: "wx" });
+  return { record, invocations };
 }
 
 async function main() {
-  const [mode, name, executable, extra] = process.argv.slice(2);
+  const [mode, name] = process.argv.slice(2);
+  if (rejectLegacyExecution(mode)) return;
   if (mode === "--prepare" && !name) console.log(JSON.stringify({ status: "prepared", run: await prepareSolo(workspace) }));
-  else if (mode === "--implement" && name && executable && !extra) {
-    const result = await implementSolo(workspace, name, executable);
-    console.log(JSON.stringify({ status: result.status, exitCode: result.exitCode, elapsedMs: result.elapsedMs,
-      error: result.error, termination: result.termination }));
-    if (result.status !== "success") process.exitCode = 1;
-  } else if (mode === "--verify" && name && !executable) {
-    const result = await verifySolo(workspace, name);
-    console.log(JSON.stringify(result));
-    if (Object.values(result.checks).some((check) => check.status !== "passed")) process.exitCode = 1;
-  } else throw new Error("INVALID_ARGUMENTS");
+  else throw new Error("INVALID_ARGUMENTS");
 }
+
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
   main().catch(() => { console.error("Experiment failed. Check inputs, existing records, and local permissions."); process.exitCode = 1; });
 }

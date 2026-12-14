@@ -21,6 +21,9 @@ const reuse = [...command, "--screen-id", "one"];
 const node = { id: "one", sourceType: "SCREEN", sourceUri: "screens/one/index.html" };
 let base: string, root: string, runs: string, flags: string[], controller: AbortController;
 let visible: boolean, pending: boolean, missing: boolean, screenshot: boolean, deny: string, calls: string[];
+let screenHtml: string | undefined;
+// Constant 2x1 grayscale JPEG, matching the screen collection fixture.
+const jpeg = "/9j/2wBDAAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/wAALCAABAAIBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAAAP/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AP//Z";
 const print = vi.fn();
 const ask = vi.fn(async (text: string) => {
   if (text.startsWith("【出所】")) return "ai all";
@@ -55,10 +58,12 @@ const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
       return reply({ structuredContent: { accepted: true } });
     case "file_get": {
       const path = params.arguments.paths[0];
+      if (path.endsWith(".jpg")) return reply({ structuredContent: { fileEntries: [{ path, mimeType: "image/jpeg",
+        data: jpeg, contentSizeBytes: String(Buffer.byteLength(jpeg, "base64")) }] } });
       if (path === "screens/one/view.png") return reply({ structuredContent: { fileEntries: [{ path, mimeType: "image/png",
         content: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg==" }] } });
       const config = path === "theme/tailwind.config.js";
-      const content = config ? "module.exports={theme:{colors:{accent:'#123'}}}" :
+      const content = config ? "module.exports={theme:{colors:{accent:'#123'}}}" : screenHtml ??
         '<html><script src="../../theme/tailwind.config.js"></script>' +
         (missing ? '<img src="missing.webp">' : "") + "</html>";
       return reply({ structuredContent: { fileEntries: [{ path, content, mimeType: config ? "text/javascript" : "text/html" }] } });
@@ -93,6 +98,7 @@ beforeEach(() => {
     "--docker-executable", fake("docker"), "--image-id", "sha256:" + "a".repeat(64)];
   visible = true;
   pending = missing = screenshot = false;
+  screenHtml = undefined;
   deny = "";
   calls = [];
   controller = new AbortController();
@@ -121,12 +127,39 @@ it.each(["generate", "reuse"])("connects %s to offline preflight, one implementa
   expect(codex).toHaveBeenCalledOnce();
   expect(last()).toMatchObject({ status: "completed", downloadedAssets: 2, missingAssets: 1,
     validation: { test: { status: "passed" }, build: { status: "passed" } } });
+  expect(last().warnings).toBeUndefined();
   expect(readFileSync(join(root, "gallery/src/App.tsx"))).toEqual(original);
   expect(existsSync(join(root, last().patch))).toBe(true);
-  expect(JSON.stringify(print.mock.calls)).not.toMatch(/test-only-key|private-answer/);
+  expect(JSON.stringify([ask.mock.calls, print.mock.calls, readRun(runs, last().runId)])).not.toMatch(/test-only-key|private-answer/);
   expect(await invoke(["status", "--run", last().runId])).toBe(0);
   expect(last().status).toBe("completed");
 }, 20000);
+
+it("shows NO_CHANGES in the completion summary and status without changing the exit code", async () => {
+  codex.mockResolvedValueOnce({ status: "success", exitCode: 0, elapsedMs: 1, answer: "done" });
+  expect(await invoke([...reuse, ...flags])).toBe(0);
+  const id = last().runId;
+  expect(last()).toMatchObject({ status: "completed", warnings: ["NO_CHANGES"] });
+  expect(await invoke(["status", "--run", id])).toBe(0);
+  expect(last()).toMatchObject({ status: "completed", warnings: ["NO_CHANGES"] });
+  expect(codex).toHaveBeenCalledOnce();
+  expect(spawn).toHaveBeenCalledTimes(4);
+});
+
+it("reads an older zero-change result without inferring or writing warnings", async () => {
+  codex.mockResolvedValueOnce({ status: "success", exitCode: 0, elapsedMs: 1, answer: "done" });
+  expect(await invoke([...reuse, ...flags])).toBe(0);
+  const id = last().runId;
+  const path = join(runs, id, "result.json");
+  const record = JSON.parse(readFileSync(path, "utf8"));
+  delete record.warnings;
+  const legacy = JSON.stringify(record);
+  writeFileSync(path, legacy);
+  expect(await invoke(["status", "--run", id])).toBe(0);
+  expect(last().status).toBe("completed");
+  expect(last().warnings).toBeUndefined();
+  expect(readFileSync(path, "utf8")).toBe(legacy);
+});
 
 it("prepares without Docker, implements once and rejects a second implementation", async () => {
   expect(await invoke([...reuse, "--prepare-only"])).toBe(0);
@@ -169,6 +202,23 @@ it.each(["generate", "one", "yes", "use", "implement"])("stops on refused %s con
   expect(codex).not.toHaveBeenCalled();
 });
 
+it("discloses Codex boundaries before approval and leaves a refused prepared run unexecuted", async () => {
+  expect(await invoke([...reuse, "--prepare-only"])).toBe(0);
+  const id = last().runId;
+  deny = "implement";
+  expect(await invoke(["implement", "--run", id, ...flags])).not.toBe(0);
+  const approvals = ask.mock.calls.map(([text]) => text).filter(text => text.startsWith("【実行承認】"));
+  expect(approvals).toHaveLength(1);
+  for (const warning of ["workspace-write", "作業ディレクトリ外の読み取り", "書き込み拒否", "ローカル設定",
+    "MCP", "子孫プロセス", "モデルとの通信", "生成コードやコマンド", "遮断は保証できません",
+    "外部ネットワークを無効にした Docker 隔離環境", "[implement]"]) {
+    expect(approvals[0]).toContain(warning);
+  }
+  expect(readRun(runs, id).status).toBe("cancelled");
+  expect(existsSync(join(runs, id, ".implementation-started"))).toBe(false);
+  expect(codex).not.toHaveBeenCalled();
+});
+
 it("resumes a pending generation by pipeline ID without replaying the prompt", async () => {
   visible = false;
   pending = true;
@@ -191,6 +241,20 @@ it("stops before token extraction if a required asset is missing", async () => {
   expect(last().error).toBe("ASSET");
   expect(existsSync(join(root, last().artifacts, "tokens.json"))).toBe(false);
   expect(spawn).not.toHaveBeenCalled();
+  expect(codex).not.toHaveBeenCalled();
+});
+
+it("persists an unconfirmed preflight cancellation even without a validation report", async () => {
+  spawn.mockImplementationOnce(() => {
+    queueMicrotask(() => controller.abort());
+    return fakeDocker();
+  }).mockImplementation(() => fakeDocker(1));
+  expect(await invoke([...reuse, ...flags])).toBe(130);
+  const id = last().runId;
+  const step = readRun(runs, id).steps.find(s => s.step === "preflight" && s.event === "end");
+  expect(step).toMatchObject({ preflight: { termination: "unconfirmed", reason: "CANCELLED" } });
+  expect(await invoke(["status", "--run", id])).toBe(0);
+  expect(last()).toMatchObject({ status: "cancelled", preflight: { termination: "unconfirmed" } });
   expect(codex).not.toHaveBeenCalled();
 });
 
@@ -355,5 +419,79 @@ it("stops if an omitted image could still be visible in the screenshot", async (
   deny = "clear";
   expect(await invoke([...reuse, ...flags])).toBe(130);
   expect(ask.mock.calls.at(-1)?.[0]).toContain("【画面の確認】");
+  expect(codex).not.toHaveBeenCalled();
+});
+
+it.each(["embedded", "cancel"])("separates embedded content approval from file exclusion (%s)", async answer => {
+  screenHtml = '<html><style>svg{width:1rem}</style><svg><circle r="1"/></svg></html>';
+  if (answer === "cancel") deny = "embedded";
+  const result = await invoke([...reuse, "--prepare-only"]);
+  const questions = ask.mock.calls.map(([text]) => text);
+  expect(questions.find(q => q.startsWith("【利用条件】"))).toContain("埋め込み内容を含む全文");
+  expect(questions.find(q => q.startsWith("【埋め込み確認】"))).toMatch(/インラインCSS.*インラインSVG.*残ります/);
+  if (answer === "cancel") expect(result).toBe(130);
+  else {
+    expect(result).toBe(0);
+    const data = verifyInputs(root, last().runId);
+    expect(data.assetReviews?.find(r => r.id === "html")?.includesEmbedded).toBe(true);
+    expect(data.acceptedMissing).toEqual(["screenshot"]);
+  }
+  expect(codex).not.toHaveBeenCalled();
+});
+
+it("stages an approved JPEG and preserves its exact bytes", async () => {
+  screenHtml = '<html><img src="photo.jpg"></html>';
+  expect(await invoke([...reuse, "--prepare-only"])).toBe(0);
+  const id = last().runId;
+  const file = verifyInputs(root, id).files.find(f => f.path.startsWith("work/reference/assets/"));
+  expect(readFileSync(join(runs, id, file!.path))).toEqual(Buffer.from(jpeg, "base64"));
+});
+
+it("keeps HTML and CSS paths without sharing the excluded JPEG, binding a reviewed replacement and screenshot", async () => {
+  screenHtml = '<html><img src="photo.jpg"><style>.box{background:url(./photo.jpg)}</style></html>';
+  screenshot = true;
+  mkdirSync(join(root, "gallery/public/artworks"), { recursive: true });
+  writeFileSync(join(root, "gallery/public/artworks/local.svg"), "<svg/>");
+  for (const reply of ["unknown asset-1", "own all", "both", "use", "embedded", "clear", "replace 1"]) {
+    ask.mockResolvedValueOnce(reply);
+  }
+  expect(await invoke([...reuse, ...flags])).toBe(0);
+  const id = last().runId;
+  const data = verifyInputs(root, id, "after");
+  expect(data.substitutions).toEqual({ "asset-1": "public/artworks/local.svg" });
+  expect(data.assetReviews?.find(r => r.id === "screenshot")?.screenshotClear).toBe(true);
+  expect(data.assetReviews?.find(r => r.id === "asset-1")).toMatchObject({ decision: "exclude", externalAI: "unknown" });
+  expect(data.files.some(f => f.path.endsWith(".jpg"))).toBe(false);
+  expect(readFileSync(join(runs, id, "work/reference/screen.html"), "utf8")).toBe(screenHtml);
+  expect(ask.mock.calls.find(([q]) => q.startsWith("【必須画像の代替】"))?.[0]).toContain("img-src,css-url");
+  expect(codex.mock.calls[0][0].prompt).toContain("For missing asset-1 use the existing app/public/artworks/local.svg only.");
+});
+
+it("keeps a CSS-only path without including or authorizing its optional image", async () => {
+  screenHtml = '<html><main style="background:url(photo.jpg)"></main></html>';
+  for (const reply of ["optional", "unknown asset-1", "own html", "both", "use", "embedded"]) {
+    ask.mockResolvedValueOnce(reply);
+  }
+  expect(await invoke([...reuse, "--prepare-only"])).toBe(0);
+  const id = last().runId;
+  const data = verifyInputs(root, id);
+  expect(data.acceptedMissing).toContain("asset-1");
+  expect(data.files.some(f => f.path.endsWith(".jpg"))).toBe(false);
+  expect(readFileSync(join(runs, id, "work/reference/screen.html"), "utf8")).toBe(screenHtml);
+  expect(readFileSync(join(runs, id, "prompt.txt"), "utf8")).toContain("Never fetch, read or recreate");
+});
+
+it("rejects replacement bytes changed while approval is pending", async () => {
+  missing = true;
+  const path = join(root, "gallery/public/artworks/local.svg");
+  mkdirSync(join(root, "gallery/public/artworks"), { recursive: true });
+  writeFileSync(path, "<svg/>");
+  for (const reply of ["own all", "both", "use"]) ask.mockResolvedValueOnce(reply);
+  ask.mockImplementationOnce(async () => {
+    writeFileSync(path, "<svg>changed</svg>");
+    return "replace 1";
+  });
+  expect(await invoke([...reuse, ...flags])).not.toBe(0);
+  expect(readRun(runs, last().runId).result?.error?.reason).toBe("HASH");
   expect(codex).not.toHaveBeenCalled();
 });

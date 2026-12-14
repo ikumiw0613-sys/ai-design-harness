@@ -1,4 +1,4 @@
-import type { AssetManifest, DesignTokens } from "./schema.js";
+import { SubstitutionCategory, SubstitutionReason, type AssetManifest, type DesignTokens } from "./schema.js";
 
 export function buildPrompt(request: string, assets: AssetManifest, tokens: DesignTokens, protectedFiles: string[]) {
   const references = assets.assets.map(a =>
@@ -23,7 +23,12 @@ export function buildPrompt(request: string, assets: AssetManifest, tokens: Desi
     "If a photo conflicts with a record, keep the original visual. Never rewrite data to match an asset.",
     "Do not edit tests, data, tooling, dependencies, lockfiles, public originals or references. Protected files:",
     ...protectedFiles.slice().sort(),
-    "Report every missing or substituted resource in your final response as JSON {substitutions:[{assetId,replacement,reason}]}, or an empty array.",
+    'Return only a JSON object with a "substitutions" array in your final response. Use {"substitutions":[]} if none.',
+    "Report each missing or substituted asset once (at most 52 items, 64 KiB total). Use only assetId, replacement and reason.",
+    "Use the exact listed assetId. For an approved replacement use its exact public/artworks/ path without the app/ prefix.",
+    "Otherwise use only " + SubstitutionCategory.options.join(" or ") + " for replacement.",
+    "Use only " + SubstitutionReason.options.join(", ") + " for reason. Never include free text, secrets or URLs.",
+    "This self-report cannot authorize replacements or prove actual asset use.",
     "Done when the layout matches the reference on desktop and mobile without horizontal overflow, behavior is preserved and existing checks remain intact.",
   ].join("\n") + "\n";
 }

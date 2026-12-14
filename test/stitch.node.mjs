@@ -104,10 +104,20 @@ test("asset probe reads only the matching screen and one fixed project asset", a
         ...(target === "hero" ? { data: data.toString("base64") } : { content: data.toString() }), contentSizeBytes: String(data.length) }
         : { path: requested, mimeType: "text/html", content: page },
     ] } }) });
-    const result = await probeGalleryAsset("fresh", hash, target, { env, fetch: mock.fetch });
+    // Six JSON bodies (initialize, tools, projects, canvas, HTML and asset), each exactly 1 KiB.
+    const fetch = async (...args) => {
+      const response = await mock.fetch(...args);
+      if (!response.body) return response;
+      const padded = Buffer.alloc(1024, 32);
+      padded.set(await response.bytes());
+      return new Response(padded, { headers: response.headers });
+    };
+    const result = await probeGalleryAsset("fresh", hash, target, { env, fetch, sessionLimitBytes: 6 * 1024 });
     assert.deepEqual(mock.calls, ["project_list", "canvas_list", "file_get", "file_get"]);
     assert.deepEqual(result, { target, path, fileList: false, bytes: data.length, sha256: createHash("sha256").update(data).digest("hex"),
       ...(target === "hero" ? { width: 2, height: 1 } : {}) });
+    await assert.rejects(probeGalleryAsset("fresh", hash, target, { env, fetch, sessionLimitBytes: 6 * 1024 - 1 }),
+      { code: "RESPONSE", details: { reason: "TOTAL_BODY_LIMIT", tool: "file_get", httpStatus: 200 } });
   }
 });
 
@@ -620,6 +630,115 @@ test("checks project read access without generating or downloading a screen", as
   ]);
   assert.equal(mock.requests.at(-1).params.name, "get_project");
   assert.deepEqual(mock.closedSessions, []);
+});
+
+function projectReply(id) {
+  return JSON.stringify({ jsonrpc: "2.0", id, result: { structuredContent: {
+    name: "projects/123", projectType: "DESIGN_V2", title: "非公開の作品",
+  } } });
+}
+
+test("rejects attempts to raise or disable byte ceilings before sending a request", async () => {
+  const mock = mockStitch();
+  for (const limits of [{ bodyLimitBytes: 30 * 1024 * 1024 + 1 }, { sessionLimitBytes: 160 * 1024 * 1024 + 1 },
+    { bodyLimitBytes: NaN }, { sessionLimitBytes: 0 }]) {
+    await assert.rejects(checkStitchProject({ env, fetch: mock.fetch, ...limits }), { code: "CONFIG" });
+  }
+  assert.equal(mock.requests.length, 0);
+});
+
+test("shares the budget across JSON initialization and SSE but not across sessions", async () => {
+  const init = JSON.stringify({ jsonrpc: "2.0", id: 1, result: {
+    protocolVersion: "2025-06-18", capabilities: { tools: {} },
+  } });
+  const event = `data: ${projectReply(2)}\n\n`;
+  const options = { env, sessionLimitBytes: Buffer.byteLength(init) + Buffer.byteLength(event),
+    fetch: async (_, request) => {
+      const { method } = JSON.parse(request.body);
+      if (method === "initialize") return new Response(init, { headers: { "content-type": "application/json" } });
+      if (method === "notifications/initialized") return new Response(null, { status: 202 });
+      return new Response(event, { headers: { "content-type": "text/event-stream" } });
+    } };
+  await assert.rejects(checkStitchProject({ ...options, sessionLimitBytes: options.sessionLimitBytes - 1 }),
+    error => error.details.reason === "TOTAL_BODY_LIMIT" && error.details.stage === "project-fetch");
+  for (let i = 0; i < 2; i++) assert.deepEqual(await checkStitchProject(options), { projectType: "DESIGN_V2" });
+});
+
+test("counts JSON bytes before parsing, independent of missing, malformed or misleading Content-Length", async () => {
+  for (const [bytes, length] of [[511], [512, "invalid"], [513], [513, "1"], [513, "invalid"]]) {
+    const mock = mockStitch(({ method, id }) => {
+      if (method !== "tools/call") return;
+      const body = Buffer.alloc(bytes, 32);
+      body.write(projectReply(id));
+      return new Response(body, { headers: { "content-type": "application/json", ...(length && { "content-length": length }) } });
+    });
+    const result = checkStitchProject({ env, fetch: mock.fetch, bodyLimitBytes: 512 });
+    if (bytes <= 512) assert.deepEqual(await result, { projectType: "DESIGN_V2" });
+    else await assert.rejects(result, error => error.code === "RESPONSE" && error.details.reason === "BODY_LIMIT");
+    assert.deepEqual(mock.closedSessions, ["mock-session"]);
+  }
+});
+
+test("accepts split SSE delimiters and UTF-8 at the byte limit and counts earlier events", async () => {
+  const event = id => `: keepalive\r\n\r\ndata: ${projectReply(id)}\r\n\r\n`;
+  for (const extra of [0, 1]) {
+    const mock = mockStitch(({ method, id }) => {
+      if (method !== "tools/call") return;
+      const body = Buffer.from(event(id));
+      let offset = 0;
+      return new Response(new ReadableStream({
+        pull(controller) {
+          if (offset === body.length) return controller.close();
+          controller.enqueue(body.subarray(offset, ++offset));
+        },
+      }), { headers: { "content-type": "text/event-stream" } });
+    });
+    const result = checkStitchProject({ env, fetch: mock.fetch, bodyLimitBytes: Buffer.byteLength(event(2)) - extra });
+    if (extra) await assert.rejects(result, error => error.code === "RESPONSE" && error.details.reason === "BODY_LIMIT");
+    else assert.deepEqual(await result, { projectType: "DESIGN_V2" });
+  }
+});
+
+test("cancels an oversized unterminated SSE event without logging or resending generation", async () => {
+  let cancelled = 0, pulls = 0;
+  const progress = [];
+  const mock = mockStitch(({ params }) => {
+    if (params?.name !== "generate_screen_from_text") return;
+    return new Response(new ReadableStream({
+      pull(controller) {
+        if (++pulls > 20) return controller.close();
+        controller.enqueue(Buffer.from("data: private-response".repeat(4)));
+      },
+      cancel() { cancelled++; },
+    }), { headers: { "content-type": "text/event-stream" } });
+  });
+  await assert.rejects(generateStitchDesign(prompt, { env, fetch: mock.fetch, bodyLimitBytes: 512,
+    onProgress: event => progress.push(event) }), error => {
+    assert.equal(error.details.reason, "BODY_LIMIT");
+    assert.equal(error.details.stage, "design-generate");
+    assert.doesNotMatch(JSON.stringify([error, error.message, progress]), /private-response|test-only-key/);
+    return true;
+  });
+  assert.equal(cancelled, 1);
+  assert.ok(pulls < 20);
+  assert.equal(mock.requests.filter(r => r.params?.name === "generate_screen_from_text").length, 1);
+});
+
+test("times out and cancels when an SSE event never ends below the byte limit", async () => {
+  let cancelled = false;
+  const mock = mockStitch(({ method }) => {
+    if (method !== "tools/call") return;
+    return new Response(new ReadableStream({
+      start(controller) { controller.enqueue(Buffer.from("data: unfinished")); },
+      cancel() { cancelled = true; },
+    }), { headers: { "content-type": "text/event-stream" } });
+  });
+  // AbortSignal.timeout alone does not keep the Node test process alive.
+  const guard = globalThis.setTimeout(() => {}, 2000);
+  try {
+    await assert.rejects(checkStitchProject({ env, fetch: mock.fetch, timeoutMs: 50 }), { code: "TIMEOUT" });
+    assert.equal(cancelled, true);
+  } finally { clearTimeout(guard); }
 });
 
 test("inspects paginated tool schemas without calling any tool or exposing server text", async () => {

@@ -8,6 +8,7 @@ import { readRun, transition } from "../src/pipeline/records.js";
 import { ownAsset } from "./asset-review.js";
 import { prepareRun } from "../src/pipeline/stage.js";
 import { extractDesignTokens } from "../src/pipeline/tokens.js";
+import { PipelineResult, ValidationCheck } from "../src/pipeline/schema.js";
 import { validateRun } from "../src/pipeline/validate.js";
 
 const spawn = vi.hoisted(() => vi.fn());
@@ -124,6 +125,8 @@ it("only completes after three isolated fixed commands and records a bounded dif
     expect.objectContaining({ kind: "added", path: "src/hero.png", patch: "binary" }),
   ]));
   expect(result?.changedFiles).toHaveLength(4);
+  expect(result?.warnings).toBeUndefined();
+  expect(PipelineResult.safeParse({ ...result, warnings: ["NO_CHANGES"] }).success).toBe(false);
   const patch = readFileSync(join(run, "changes.patch"), "utf8");
   expect(patch).toContain("+// new layout");
   expect(patch).not.toMatch(/ignored|private-token|\0/);
@@ -131,6 +134,41 @@ it("only completes after three isolated fixed commands and records a bounded dif
   await expect(validateRun(options())).rejects.toThrow();
   expect(readFileSync(join(run, "result.json"), "utf8")).toBe(saved);
 }, 15000);
+
+it("runs all checks and stores NO_CHANGES once on the completed result only", async () => {
+  start();
+  expect((await validateRun(options())).status).toBe("completed");
+  expect(spawn).toHaveBeenCalledTimes(3);
+  const result = state().result!;
+  expect(result).toMatchObject({ changedFiles: [], warnings: ["NO_CHANGES"], validation: { runId, changes: [] } });
+  expect(Object.values(result.validation!.checks).map(c => c.status)).toEqual(Array(6).fill("passed"));
+  expect(readFileSync(join(run, "changes.patch"), "utf8")).toBe("");
+  expect(readFileSync(join(run, "result.json"), "utf8").match(/NO_CHANGES/g)).toHaveLength(1);
+  expect(readFileSync(join(run, "validation.json"), "utf8")).not.toContain("NO_CHANGES");
+  expect(JSON.parse(readFileSync(join(run, "validation.json"), "utf8"))).toEqual(result.validation);
+  expect(PipelineResult.safeParse({ ...result, warnings: ["NO_CHANGES", "NO_CHANGES"] }).success).toBe(false);
+  expect(PipelineResult.safeParse({ ...result, validation: undefined }).success).toBe(false);
+});
+
+it("does not warn for an unchanged app that fails validation", async () => {
+  start();
+  spawn.mockImplementationOnce(() => child(1));
+  expect((await validateRun(options())).status).toBe("failed");
+  const result = state().result!;
+  expect(result.validation).toMatchObject({ changes: [], checks: { diff: { status: "passed" }, test: { status: "failed" } } });
+  expect(result.warnings).toBeUndefined();
+  expect(PipelineResult.safeParse({ ...result, warnings: ["NO_CHANGES"] }).success).toBe(false);
+});
+
+it("does not interpret an empty change list from a failed snapshot as NO_CHANGES", async () => {
+  start();
+  writeFileSync(join(app, "unexpected.txt"), "outside the Gallery inventory");
+  expect((await validateRun(options())).status).toBe("failed");
+  const result = state().result!;
+  expect(result.validation).toMatchObject({ changes: [], checks: { diff: { status: "failed", reason: "DIFF_LIMIT" } } });
+  expect(result.warnings).toBeUndefined();
+  expect(spawn).not.toHaveBeenCalled();
+});
 
 it("rejects prepared runs and missing implementation evidence", async () => {
   await expect(validateRun(options())).rejects.toThrow();
@@ -182,6 +220,114 @@ it("records unavailable isolation as not-run even when the executable exists", a
   expect(spawn).toHaveBeenCalledOnce();
 });
 
+const containerId = "c".repeat(64);
+type Observation = "running" | "created" | "exited" | "missing" | "foreign" | "renamed" | "replaced" | "offline" | "wait";
+
+function interrupt(observations: Observation[], kill: number | "wait" = 0, cliExits = true) {
+  start();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const controller = new AbortController();
+  const cli = child("wait");
+  if (cliExits) cli.kill.mockImplementation(() => cli.emit("close", 0));
+  const commands: string[][] = [];
+  let name: string, owner: string;
+  spawn.mockImplementation((_exe, args: string[]) => {
+    if (args.includes("run")) {
+      name = args[args.indexOf("--name") + 1];
+      owner = args[args.indexOf("--label") + 1].split("=")[1];
+      return cli;
+    }
+    commands.push(args);
+    if (args.includes("kill")) return child(kill);
+    const next = observations.shift();
+    if (!next || next === "offline") return child(1, out => out.write("private error"));
+    if (next === "wait") return child("wait");
+    const id = next === "replaced" ? "d".repeat(64) : containerId;
+    const status = ["foreign", "renamed", "replaced"].includes(next) ? "running" : next;
+    return child(0, out => {
+      if (next !== "missing") out.write([id, next === "renamed" ? "other" : name, status,
+        next === "foreign" ? "another-run" : owner].join(" ") + "\n");
+    });
+  });
+  const pending = validateRun({ ...options(), signal: controller.signal });
+  controller.abort();
+  return { pending, cli, commands };
+}
+
+it("waits for the kill and a subsequent state check even when the run CLI closes successfully", async () => {
+  const { pending, cli, commands } = interrupt(["running", "wait"], "wait");
+  cli.stdout.write(Buffer.alloc(1024 * 1024 + 1));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(state().status).toBe("validating");
+  const args = spawn.mock.calls[0][1] as string[];
+  const label = args[args.indexOf("--label") + 1];
+  expect(label).toContain("ai-design-harness.validation=" + runId + ".test.");
+  expect(commands[0]).toContain("label=" + label);
+  expect(commands.at(-1)?.slice(-2)).toEqual(["kill", containerId]);
+  spawn.mock.results.at(-1)!.value.emit("close", 0);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(state().status).toBe("validating");
+  expect(commands.at(-1)).toContain("ls");
+  spawn.mock.results.at(-1)!.value.emit("close", 0);
+  expect((await pending).status).toBe("cancelled");
+  expect(commands.filter(args => args.includes("kill"))).toHaveLength(1);
+  expect(cli.kill).toHaveBeenCalledOnce();
+  expect(state().result?.validation?.checks.test).toMatchObject({ reason: "CANCELLED", termination: "confirmed" });
+});
+
+it.each([
+  ["running", ["running", "exited"], 0, undefined, 1],
+  ["already stopped", ["exited"], 0, undefined, 0],
+  ["late creation", ["missing", "created", "running", "missing"], 0, undefined, 1],
+  ["never observed", Array(4).fill("missing"), 0, "NOT_OBSERVED", 0],
+  ["still starting", Array(4).fill("created"), 0, "STILL_ACTIVE", 0],
+  ["daemon unavailable", ["offline"], 0, "STATE_UNAVAILABLE", 0],
+  ["state check timeout", ["wait"], 0, "STATE_UNAVAILABLE", 0],
+  ["foreign label", ["foreign"], 0, "IDENTITY_MISMATCH", 0],
+  ["wrong name", ["renamed"], 0, "IDENTITY_MISMATCH", 0],
+  ["changed ID", ["created", "replaced"], 0, "IDENTITY_MISMATCH", 0],
+  ["kill failed", ["running", "running", "running"], 1, "STILL_ACTIVE", 1],
+  ["kill timeout", ["running", "running", "running"], "wait", "STILL_ACTIVE", 1],
+  ["failed kill but already exited", ["running", "exited"], 1, undefined, 1],
+  ["lost daemon after kill", ["running", "offline"], 0, "STATE_UNAVAILABLE", 1],
+  ["timed out after kill", ["running", "wait"], 0, "STATE_UNAVAILABLE", 1],
+  ["still running after successful kill", Array(3).fill("running"), 0, "STILL_ACTIVE", 1],
+] as const)("bounds cleanup for %s", async (_, observations, kill, failure, kills) => {
+  const { pending, commands } = interrupt([...observations], kill);
+  await vi.advanceTimersByTimeAsync(15_000);
+  expect((await pending).status).toBe("cancelled");
+  const check = state().result!.validation!.checks.test;
+  expect(check).toMatchObject({ termination: failure ? "unconfirmed" : "confirmed", reason: "CANCELLED", status: "cancelled" });
+  expect(check.terminationReason).toBe(failure);
+  expect(commands.length).toBeLessThanOrEqual(7);
+  expect(commands.filter(args => args.includes("kill"))).toHaveLength(kills);
+  for (const args of commands) {
+    if (args.includes("kill")) expect(args.at(-1)).toBe(containerId);
+    else expect(args).toEqual(expect.arrayContaining(["container", "ls", "--all", "--no-trunc", "--filter"]));
+  }
+  expect(readFileSync(join(run, "validation.json"), "utf8")).not.toContain("private error");
+});
+
+it("keeps the result unconfirmed when the run CLI never exits", async () => {
+  const { pending } = interrupt(["exited"], 0, false);
+  expect((await pending).status).toBe("cancelled");
+  expect(state().result?.validation?.checks.test).toMatchObject({
+    termination: "unconfirmed", terminationReason: "CLI_UNCONFIRMED",
+  });
+});
+
+it("records not-started when Docker cannot spawn", async () => {
+  start();
+  spawn.mockImplementationOnce(() => { throw new Error("spawn failed"); });
+  expect((await validateRun(options())).status).toBe("failed");
+  expect(state().result?.validation?.checks.test).toMatchObject({ termination: "not-started", status: "not-run" });
+  expect(spawn).toHaveBeenCalledOnce();
+});
+
+it("does not accept an unconfirmed stop as a successful validation check", () => {
+  expect(ValidationCheck.safeParse({ status: "passed", termination: "unconfirmed", exitCode: 0, elapsedMs: 1 }).success).toBe(false);
+});
+
 it.each(["timeout", "cancel", "output", "crash"])("handles %s without passing or retrying", async reason => {
   start();
   const controller = new AbortController();
@@ -191,9 +337,10 @@ it.each(["timeout", "cancel", "output", "crash"])("handles %s without passing or
     if (reason === "output") out.write(Buffer.alloc(1024 * 1024 + 1));
   }));
   const pending = validateRun({ ...options(), signal: controller.signal });
-  if (reason === "timeout") vi.advanceTimersByTime(180000);
+  await vi.runAllTimersAsync();
   const event = await pending;
   expect(event.status).toBe(reason === "cancel" ? "cancelled" : "failed");
+  expect(state().result?.validation?.checks.test.termination).toBe("unconfirmed");
   expect(state().result?.validation?.checks.test.reason).toBe(
     { timeout: "TIMEOUT", cancel: "CANCELLED", output: "OUTPUT_LIMIT", crash: "PROCESS_FAILED" }[reason]);
   expect(spawn.mock.calls.filter(([, args]) => args.includes("run"))).toHaveLength(1);
@@ -232,7 +379,7 @@ it("rejects concurrent validation and detects source changes during the checks",
 it("does not start a process after cancellation", async () => {
   start();
   expect((await validateRun({ ...options(), signal: AbortSignal.abort() })).status).toBe("cancelled");
-  expect(state().result?.validation?.checks.test.status).toBe("not-run");
+  expect(state().result?.validation?.checks.test).toMatchObject({ status: "not-run", termination: "not-started" });
   expect(spawn).not.toHaveBeenCalled();
 });
 

@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { runCodex, validateCodexPaths, type CodexResult } from "../providers/codex.js";
 import { readRun, recordElapsed, transition } from "./records.js";
 import { implementationInputs, StageError, verifyInputs } from "./stage.js";
-import { ImplementationOptions, ImplementationRecord, type PhaseError } from "./schema.js";
+import { ImplementationOptions, ImplementationRecord, SubstitutionAnswer, SubstitutionCategory, type PhaseError } from "./schema.js";
 
 export type ImplementationApproval = {
   runId: string; model: string; executable: string; timeoutMs: number;
@@ -25,7 +25,32 @@ async function confirmed(approve: Options["approve"], plan: ImplementationApprov
   finally { signal?.removeEventListener("abort", cancel); }
 }
 
-function summarize(model: string, response: CodexResult, elapsedMs: number): ImplementationRecord {
+type ReportTargets = ReadonlyMap<string, string | undefined>;
+
+function substitutionReport(answer: string | undefined, targets: ReportTargets): NonNullable<ImplementationRecord["substitutionReport"]> {
+  if (answer === undefined) return { status: "not-reported" };
+  if (Buffer.byteLength(answer) > 64 * 1024) return { status: "invalid" };
+  if (!answer.trim()) return { status: "not-reported" };
+  try {
+    const raw: unknown = JSON.parse(answer);
+    // Older prompts also permitted a bare empty array.
+    const parsed = SubstitutionAnswer.safeParse(Array.isArray(raw) && !raw.length ? { substitutions: [] } : raw);
+    if (!parsed.success) return { status: "invalid" };
+    for (const { assetId, replacement } of parsed.data.substitutions) {
+      if (!targets.has(assetId)) return { status: "invalid" };
+      const approved = targets.get(assetId);
+      if (approved ? replacement !== approved : !SubstitutionCategory.safeParse(replacement).success) {
+        return { status: "invalid" };
+      }
+    }
+    return { status: "reported", source: "model", items: parsed.data.substitutions };
+  } catch {
+    // Never persist parser diagnostics or the untrusted response.
+    return { status: "invalid" };
+  }
+}
+
+function summarize(model: string, response: CodexResult, elapsedMs: number, targets: ReportTargets): ImplementationRecord {
   const hints = [response.diagnostic?.jsonl, response.diagnostic?.stderr];
   const termination = response.termination ?? (response.exitCode === null ? "unconfirmed" : "confirmed");
   const error = response.status === "cancelled" ? "CANCELLED"
@@ -35,10 +60,11 @@ function summarize(model: string, response: CodexResult, elapsedMs: number): Imp
       ?? response.error ?? "PROCESS_FAILED";
   return ImplementationRecord.parse({
     requestedModel: model, elapsedMs, termination, error, exitCode: response.exitCode, usage: response.usage,
+    substitutionReport: substitutionReport(response.answer, targets),
   });
 }
 
-async function execute(runs: string, id: string, input: Parameters<typeof runCodex>[0], model: string) {
+async function execute(runs: string, id: string, input: Parameters<typeof runCodex>[0], model: string, targets: ReportTargets) {
   const started = performance.now();
   const elapsed = () => Math.round(performance.now() - started);
   const logging = new AbortController();
@@ -49,11 +75,12 @@ async function execute(runs: string, id: string, input: Parameters<typeof runCod
   }, 30_000);
   try {
     const response = await runCodex({ ...input, signal });
-    const record = summarize(model, response, elapsed());
+    const record = summarize(model, response, elapsed(), targets);
     if (logging.signal.aborted) record.error = "IO_ERROR";
     return record;
   } catch {
     return ImplementationRecord.parse({ requestedModel: model, elapsedMs: elapsed(),
+      substitutionReport: { status: "not-reported" },
       termination: "unconfirmed", exitCode: null, error: signal.aborted && !logging.signal.aborted ? "CANCELLED" : "IO_ERROR" });
   } finally { clearInterval(timer); }
 }
@@ -78,6 +105,7 @@ export async function implementRun({ root, runId, model, executable, timeoutMs, 
   let downloadedAssets = 0, missingAssets = 0;
   const summary = () => ({ requestedModel: model, downloadedAssets, missingAssets, changedFiles: [] });
   let input;
+  let targets: ReportTargets;
   try {
     const initial = implementationInputs(allowedRoot, runId, anchor);
     ({ downloadedAssets, missingAssets } = initial);
@@ -99,6 +127,7 @@ export async function implementRun({ root, runId, model, executable, timeoutMs, 
       throw new StageError("HASH");
     }
     input = { ...settings, executable: trusted };
+    targets = checked.reportTargets;
   } catch (error) {
     if (signal?.aborted) return transition(runs, runId, "awaiting-confirmation", { ...summary(), status: "cancelled" });
     return transition(runs, runId, "awaiting-confirmation", {
@@ -108,7 +137,7 @@ export async function implementRun({ root, runId, model, executable, timeoutMs, 
 
   onStarting?.();
   transition(runs, runId, "awaiting-confirmation", { status: "implementing" }, { launch: launch.data });
-  const implementation = await execute(runs, runId, input, model);
+  const implementation = await execute(runs, runId, input, model, targets);
   try { verifyInputs(allowedRoot, runId, "after", anchor); }
   catch (error) { implementation.integrityError = phaseError(error, "implementing"); }
   const code = implementation.error;

@@ -8,6 +8,8 @@ const endpoint = "https://stitch.googleapis.com/mcp";
 const protocolVersion = "2025-06-18";
 const artifactsDirectory = fileURLToPath(new URL("../../artifacts/", import.meta.url));
 const pngSignature = Buffer.from("89504e470d0a1a0a", "hex");
+const maxBodyBytes = 30 * 1024 * 1024;
+const maxSessionBytes = 160 * 1024 * 1024;
 
 const messages = {
   AUTH: "Stitch authentication or project access failed. Check STITCH_API_KEY and the project's permissions.",
@@ -56,6 +58,9 @@ type StitchOptions = {
   env?: Partial<Record<"STITCH_API_KEY" | "STITCH_PROJECT_ID" | "STITCH_GENERATION_TIMEOUT_MS", string>>;
   fetch?: typeof fetch;
   timeoutMs?: number;
+  // Callers may impose smaller budgets, never raise the transport ceilings.
+  bodyLimitBytes?: number;
+  sessionLimitBytes?: number;
   outputDirectory?: string;
   onProgress?: (event: { stage: StitchStage; status: "started" | "completed" | "skipped"; elapsedMs?: number }) => void;
 };
@@ -179,17 +184,21 @@ async function readResponse(
     return record(await response.json());
   }
   if (!contentType.startsWith("text/event-stream") || !response.body) {
+    void response.body?.cancel().catch(() => undefined);
     throw new StitchError("RESPONSE");
   }
 
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
   try {
     let pending = "";
+    const separator = /\r?\n\r?\n/g;
     for (;;) {
       const { value, done } = await reader.read();
       if (done) break;
+      // A split CRLF/CRLF separator can start in the previous three characters.
+      separator.lastIndex = Math.max(0, pending.length - 3);
       pending += value;
-      let boundary = /\r?\n\r?\n/.exec(pending);
+      let boundary = separator.exec(pending);
       while (boundary) {
         const data = pending.slice(0, boundary.index).split(/\r?\n/)
           .filter((line) => line.startsWith("data:"))
@@ -204,7 +213,8 @@ async function readResponse(
             await answer(reply.id, reply.method);
           }
         }
-        boundary = /\r?\n\r?\n/.exec(pending);
+        separator.lastIndex = 0;
+        boundary = separator.exec(pending);
       }
     }
     throw new StitchError("RESPONSE");
@@ -271,6 +281,14 @@ async function withStitchSession<T>(
 
   const requestTimeoutMs = options.timeoutMs ?? 300_000;
   const request = options.fetch ?? fetch;
+  const bodyLimit = options.bodyLimitBytes ?? maxBodyBytes;
+  const sessionLimit = options.sessionLimitBytes ?? maxSessionBytes;
+  if (!Number.isSafeInteger(bodyLimit) || bodyLimit < 1 || bodyLimit > maxBodyBytes
+    || !Number.isSafeInteger(sessionLimit) || sessionLimit < 1 || sessionLimit > maxSessionBytes) {
+    throw new StitchError("CONFIG");
+  }
+  // One budget per MCP session, including initialization, pagination and all tool replies.
+  let received = 0;
   const headers = new Headers({
     "content-type": "application/json",
     accept: "application/json, text/event-stream",
@@ -278,8 +296,25 @@ async function withStitchSession<T>(
   });
   let nextId = 1;
 
-  function send(init: RequestInit) {
-    return request(version ? `${endpoint}/${version}` : endpoint, { ...init, headers: new Headers(headers), redirect: "error" });
+  async function send(init: RequestInit, readBody = false) {
+    const response = await request(version ? `${endpoint}/${version}` : endpoint,
+      { ...init, headers: new Headers(headers), redirect: "error" });
+    if (!response.body) return response;
+    if (!response.ok || !readBody) {
+      void response.body.cancel().catch(() => undefined);
+      return response;
+    }
+    let bytes = 0;
+    const body = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        bytes += chunk.byteLength;
+        received += chunk.byteLength;
+        if (received > sessionLimit) throw new StitchError("RESPONSE", { reason: "TOTAL_BODY_LIMIT" });
+        if (bytes > bodyLimit) throw new StitchError("RESPONSE", { reason: "BODY_LIMIT" });
+        controller.enqueue(chunk);
+      },
+    }), { signal: init.signal ?? undefined });
+    return new Response(body, { status: response.status, headers: response.headers });
   }
 
   function checkStatus(response: Response) {
@@ -312,7 +347,7 @@ async function withStitchSession<T>(
         method: "POST",
         signal,
         body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
-      });
+      }, id !== undefined);
       httpStatus = response.status;
       checkStatus(response);
       if (id === undefined) {
@@ -397,8 +432,7 @@ async function withStitchSession<T>(
     if (headers.has("mcp-session-id")) {
       // Cleanup must not obscure the outcome of generation or verification.
       try {
-        const response = await send({ method: "DELETE", signal: AbortSignal.timeout(3_000) });
-        await response.body?.cancel();
+        await send({ method: "DELETE", signal: AbortSignal.timeout(3_000) });
       } catch {
         // The server can expire the session when explicit termination is unavailable.
       }
@@ -1008,7 +1042,8 @@ async function doV2(prompt: string | undefined, run: string | undefined, options
           throw new StitchError("RESPONSE", { tool: "file_get", reason: "INVALID_HTML_CONTENT" });
         }
         const sizeBytes = Buffer.byteLength(html);
-        if (sizeBytes > 10 * 1024 * 1024 || (entry.contentSizeBytes !== undefined && entry.contentSizeBytes !== String(sizeBytes))) {
+        if (sizeBytes > 10 * 1024 * 1024) throw new StitchError("RESPONSE", { reason: "HTML_SIZE_LIMIT" });
+        if (entry.contentSizeBytes !== undefined && entry.contentSizeBytes !== String(sizeBytes)) {
           throw new StitchError("RESPONSE", { reason: "HTML_SIZE_MISMATCH" });
         }
         return { html, sizeBytes, sha256: createHash("sha256").update(html).digest("hex") };
@@ -1025,14 +1060,15 @@ async function doV2(prompt: string | undefined, run: string | undefined, options
         // Only save byte-verified PNGs. Never fetch a URL from tool output.
         if (data.length > 13981016) throw new StitchError("RESPONSE", { reason: "IMAGE_SIZE_LIMIT" });
         const bytes = Buffer.from(data, "base64");
-        if (bytes.length <= 10 * 1024 * 1024 && !bytes.includes(key)
+        if (bytes.length > 10 * 1024 * 1024) throw new StitchError("RESPONSE", { reason: "IMAGE_SIZE_LIMIT" });
+        if (!bytes.includes(key)
           && (entry.contentSizeBytes === undefined || entry.contentSizeBytes === String(bytes.length))
           && bytes.toString("base64") === data) {
           return { bytes, dimensions: verifyScreenshot(bytes), sha256: createHash("sha256").update(bytes).digest("hex") };
         }
         throw new StitchError("RESPONSE", { tool: "file_get", reason: "UNSUPPORTED_IMAGE_CONTENT" });
       }).catch((error: unknown) => {
-        if (!(error instanceof StitchError)) throw error;
+        if (!(error instanceof StitchError) || (error.code === "RESPONSE" && error.details.reason?.endsWith("_LIMIT"))) throw error;
         imageFailure = error.details;
         return undefined;
       });
@@ -1238,32 +1274,14 @@ function validateAsset(asset: { content: string; mime: unknown; size: unknown },
 }
 
 
-function assetTransport(options: StitchOptions, deadline?: AbortSignal) {
-  let received = 0;
+function assetTransport(options: StitchOptions, deadline?: AbortSignal): StitchOptions {
   const request = options.fetch ?? fetch;
-  const bounded: StitchOptions = { ...options, timeoutMs: 30_000, fetch: async (url, init) => {
+  return { ...options, timeoutMs: 30_000, fetch: async (url, init) => {
     if (url !== endpoint + "/v2" || init?.redirect !== "error") throw new StitchError("CONFIG");
     if (deadline?.aborted) throw new StitchError("TIMEOUT");
     const signal = deadline && init.signal ? AbortSignal.any([deadline, init.signal]) : deadline ?? init.signal;
-    const response = await request(url, { ...init, signal });
-    if (!response.body) return response;
-    if (!response.ok) {
-      await response.body.cancel().catch(() => undefined);
-      return response;
-    }
-    let bytes = 0;
-    const body = response.body.pipeThrough(new TransformStream({
-      transform(chunk: Uint8Array, controller) {
-        bytes += chunk.byteLength;
-        received += chunk.byteLength;
-        if (received > 160 * 1024 * 1024) throw new StitchError("RESPONSE", { reason: "TOTAL_BODY_LIMIT" });
-        if (bytes > 30 * 1024 * 1024) throw new StitchError("RESPONSE", { reason: "BODY_LIMIT" });
-        controller.enqueue(chunk);
-      },
-    }));
-    return new Response(body, { status: response.status, headers: response.headers });
+    return request(url, { ...init, signal });
   } };
-  return { bounded, overLimit: () => received > 160 * 1024 * 1024 };
 }
 
 function assetEntry(entry: Record<string, unknown> | undefined, expected: string, key: string) {
@@ -1280,7 +1298,7 @@ export async function withScreenAssets(
   collect: (get: (path: string) => Promise<ReturnType<typeof validateAsset>>) => Promise<void>,
 ) {
   const key = apiKeyOf(options);
-  const { bounded } = assetTransport(options, deadline);
+  const bounded = assetTransport(options, deadline);
   return withStitchSession(bounded, async session => {
     if (session.projectId !== screen.projectId) throw new StitchError("PROJECT");
     const client = await v2Client(session, bounded);
@@ -1326,7 +1344,7 @@ export async function probeGalleryAsset(
   }
   const paths = batch ? galleryPaths : [target === "hero" ? heroPath : configPath];
   const key = apiKeyOf(options);
-  const { bounded, overLimit } = assetTransport(options);
+  const bounded = assetTransport(options);
   return withStitchSession(bounded, async (session) => {
     const tools = await listStitchTools(session, bounded);
     const fileList = tools.some((tool) => record(tool)?.name === "file_list");
@@ -1384,7 +1402,7 @@ export async function probeGalleryAsset(
           const reason = error instanceof StitchError ? error.details.reason ?? code : code;
           assets.push({ ...source, status: "failed", code, reason });
           if (["AUTH", "QUOTA", "SESSION", "TIMEOUT", "SAVE"].includes(code)
-            || reason === "TOTAL_SIZE_LIMIT" || overLimit()) stopReason = reason;
+            || reason.endsWith("_LIMIT")) stopReason = reason;
           continue;
         }
       }

@@ -75,7 +75,25 @@ describe("Codex CLI adapter", () => {
     } finally { delete process.env[secretName]; }
   });
 
-  test("uses workspace-write only for the isolated implementation directory", async () => {
+  test("keeps login locations and restricts the direct child environment to the allowlist", async () => {
+    const allowed = ["PATH", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "SYSTEMROOT", "WINDIR",
+      "TEMP", "TMP", "TMPDIR", "CODEX_HOME", "LANG", "LC_ALL", "LC_CTYPE", "PATHEXT", "COMSPEC"];
+    for (const key of allowed) vi.stubEnv(key, "dummy-" + key);
+    for (const key of ["STITCH_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY", "HTTP_PROXY", "GITHUB_TOKEN", "OTHER"]) {
+      vi.stubEnv(key, "dummy-not-allowed");
+    }
+    mockChild(proc => finish(proc, line({ type: "item.completed", item: { type: "agent_message", text: "done" } })
+      + line({ type: "turn.completed" })));
+    const result = await runCodex(input({ mode: "implement" }));
+    expect(result.status).toBe("success");
+    const env = state.spawn.mock.calls[0][2].env;
+    expect([...new Set(Object.keys(env).map(name => name.toUpperCase()))].sort()).toEqual(allowed.sort());
+    expect(env.HOME).toBe("dummy-HOME");
+    expect(env.CODEX_HOME).toBe("dummy-CODEX_HOME");
+    expect(JSON.stringify(result)).not.toContain("dummy-");
+  });
+
+  test("requests workspace-write only for the validated implementation directory", async () => {
     mockChild((proc) => finish(proc, line({ type: "item.completed", item: { type: "agent_message", text: "done" } })
       + line({ type: "turn.completed" })));
     expect((await runCodex(input({ mode: "implement", imagePath: undefined }))).status).toBe("success");

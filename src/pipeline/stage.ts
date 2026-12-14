@@ -4,9 +4,9 @@ import { isDeepStrictEqual } from "node:util";
 import { join, posix } from "node:path";
 import ts from "typescript";
 import { createRun, readRun, transition } from "./records.js";
-import { AssetManifest, DesignTokens, InputManifest, InputPath, RunId, type InputFile, type PhaseError } from "./schema.js";
+import { ArtworkPath, AssetManifest, DesignTokens, InputManifest, InputPath, RunId, type InputFile, type PhaseError } from "./schema.js";
 import { extractDesignTokens } from "./tokens.js";
-import { mayUse, replaceable } from "./assets.js";
+import { discoverHtmlAssets, mayUse, replaceable } from "./assets.js";
 import { buildPrompt } from "./prompt.js";
 
 const MiB = 1024 * 1024;
@@ -22,6 +22,7 @@ type StageInput = {
   requiredFiles?: string[];
   assetReviews: NonNullable<InputManifest["assetReviews"]>;
   reviewedManifest?: AssetManifest;
+  reviewedReplacements?: Record<string, string>;
   substitutions?: InputManifest["substitutions"];
   decisions?: InputManifest["decisions"];
   acceptedMissing?: string[];
@@ -197,14 +198,42 @@ export function validationAssets(run: string) {
 }
 
 export function replacementCandidates(root: string, target: string) {
-  return checkTarget(root, target, "Gallery").map(path => path.slice(target.length + 1)).filter(isArtwork);
+  return checkTarget(root, target, "Gallery").map(path => path.slice(target.length + 1)).filter(isArtwork)
+    .map(path => ({ path, sha256: digest(read(root, target + "/" + path)) }));
 }
 
 function isArtwork(path: string) {
-  return /^public\/artworks\/.+\.(svg|png|jpe?g|webp)$/i.test(path);
+  return ArtworkPath.safeParse(path).success;
 }
 
 type Permissions = Pick<InputManifest, "decisions" | "acceptedMissing" | "assetReviews" | "substitutions">;
+
+// Repeat discovery on the exact bytes being shared, including when launching an older prepared run.
+function checkDesignScope(bytes: Buffer, manifest: AssetManifest, permissions: Permissions) {
+  const found = discoverHtmlAssets(new TextDecoder("utf8", { fatal: true }).decode(bytes), manifest.sourceHtmlPath);
+  if (found.stopReason) throw new StageError("INVALID_INPUT", manifest.htmlPath, "ASSET");
+  const approval = (a: AssetManifest["assets"][number]) => permissions.assetReviews?.find(r =>
+    r.id === a.id && r.sha256 === a.sha256 && r.decision === "use");
+  const html = manifest.assets.find(a => a.kind === "html" && a.localPath === manifest.htmlPath);
+  if (!html || (found.embedded.length && !approval(html)?.includesEmbedded)) {
+    throw new StageError("UNVERIFIED", manifest.htmlPath, "TERMS");
+  }
+  // A path in HTML/CSS is not the image body. Its file must still go through approvedAsset.
+  for (const ref of found.assets) {
+    if (ref.kind !== "image" || !ref.sourcePath) continue;
+    if (!manifest.assets.some(a => a.kind === "image" && a.sourcePath === ref.sourcePath && (!ref.required || a.required))) {
+      throw new StageError("UNRESOLVED", manifest.htmlPath, "ASSET");
+    }
+  }
+  if (manifest.assets.some(a => a.kind === "image" && !approval(a))) {
+    for (const a of manifest.assets) {
+      const screen = a.kind === "screenshot" && approval(a);
+      if (screen && !screen.screenshotClear) {
+        throw new StageError("UNVERIFIED", a.id, "CONFIRMATION_REQUIRED");
+      }
+    }
+  }
+}
 
 function approvedAsset(a: AssetManifest["assets"][number], permissions: Permissions) {
   const { decisions, acceptedMissing, assetReviews, substitutions } = permissions;
@@ -228,13 +257,17 @@ function approvedAsset(a: AssetManifest["assets"][number], permissions: Permissi
   } else if (!acceptedMissing.includes(a.id)) throw new StageError("UNRESOLVED", a.id, "CONFIRMATION_REQUIRED");
 }
 
-function checkExclusions(files: InputFile[], permissions: Permissions) {
-  const denied = new Set(permissions.assetReviews?.filter(r => r.decision === "exclude").map(r => r.sha256));
-  for (const file of files) {
-    if (file.path.startsWith("work/") && denied.has(file.sha256)) throw new StageError("UNVERIFIED", file.path, "TERMS");
+function checkExclusion(file: InputFile, permissions: Permissions) {
+  if (file.path.startsWith("work/") && permissions.assetReviews?.some(r => r.decision === "exclude" && r.sha256 === file.sha256)) {
+    throw new StageError("UNVERIFIED", file.path, "TERMS");
   }
-  for (const path of Object.values(permissions.substitutions ?? {})) {
-    if (!isArtwork(path) || !files.some(f => f.path === "work/app/" + path && f.role === "protected" && f.sizeBytes)) {
+}
+
+function checkSubstitutions(files: InputFile[], permissions: Permissions, assets: AssetManifest) {
+  for (const [id, path] of Object.entries(permissions.substitutions ?? {})) {
+    const asset = assets.assets.find(a => a.id === id);
+    if (!asset || !replaceable(asset) || approvedAsset(asset, permissions) || !isArtwork(path)
+      || !files.some(f => f.path === "work/app/" + path && f.role === "protected" && f.sizeBytes)) {
       throw new StageError("MISSING", path, "ASSET");
     }
   }
@@ -254,10 +287,15 @@ export function implementationInputs(root: string, id: string, anchor: string) {
   }
   const assets = AssetManifest.parse(JSON.parse(verified("design/asset-manifest.json").toString("utf8")));
   if (assets.stopReason) throw new StageError("INVALID_INPUT", "asset-manifest.json", "ASSET");
-  checkExclusions(manifest.files, manifest);
+  for (const file of manifest.files) checkExclusion(file, manifest);
+  checkSubstitutions(manifest.files, manifest, assets);
+  checkDesignScope(verified("work/reference/" + assets.htmlPath), assets, manifest);
+  const reportTargets = new Map<string, string | undefined>();
   let downloadedAssets = 0, imagePath: string | undefined;
   for (const asset of assets.assets) {
     const local = approvedAsset(asset, manifest);
+    reportTargets.set(asset.id, manifest.substitutions && Object.hasOwn(manifest.substitutions, asset.id)
+      ? manifest.substitutions[asset.id] : undefined);
     if (!local) continue;
     downloadedAssets++;
     const path = (asset.kind === "design-config" ? "design/" : "work/reference/") + local;
@@ -272,7 +310,7 @@ export function implementationInputs(root: string, id: string, anchor: string) {
     }
   }
   const prompt = verified("prompt.txt").toString("utf8");
-  return { prompt, imagePath, work, downloadedAssets, missingAssets: assets.assets.length - downloadedAssets };
+  return { prompt, imagePath, work, downloadedAssets, missingAssets: assets.assets.length - downloadedAssets, reportTargets };
 }
 
 export function checkTarget(root: string, target: string, request: string, requiredFiles: string[] = []) {
@@ -322,16 +360,18 @@ export async function prepareRun(input: StageInput, existingRun?: string) {
     const { assetReviews, substitutions } = input;
     const decisions = input.decisions ?? {};
     const acceptedMissing = input.acceptedMissing ?? [];
+    const permissions = { decisions, acceptedMissing, assetReviews, substitutions };
     function save(path: string, role: InputFile["role"], bytes: Buffer) {
+      const file = entry(path, role, bytes);
+      checkExclusion(file, permissions);
       write(run, path, bytes);
-      files.push(entry(path, role, bytes));
+      files.push(file);
     }
     function designFile(name: string, bytes: Buffer, share = true) {
       safe(bytes, name, true);
       save("design/" + name, "design", bytes);
       if (share) save("work/reference/" + name, "reference", bytes);
     }
-    const permissions = { decisions, acceptedMissing, assetReviews, substitutions };
     const references = structuredClone(assets);
     let designSize = 0;
     for (const a of references.assets) {
@@ -360,6 +400,7 @@ export async function prepareRun(input: StageInput, existingRun?: string) {
       if (designSize > 64 * MiB) throw new StageError("LIMIT", path);
       if (bytes.length !== a.sizeBytes) throw new StageError("SIZE", path);
       if (digest(bytes) !== a.sha256) throw new StageError("HASH", path);
+      if (a.kind === "html") checkDesignScope(bytes, assets, permissions);
       designFile(path, bytes, a.kind !== "design-config");
       downloadedAssets++;
     }
@@ -386,6 +427,8 @@ export async function prepareRun(input: StageInput, existingRun?: string) {
     for (const path of app) {
       const name = path.slice(target.length + 1);
       const bytes = read(root, path);
+      if (input.reviewedReplacements && Object.hasOwn(input.reviewedReplacements, name)
+        && input.reviewedReplacements[name] !== digest(bytes)) throw new StageError("HASH", path);
       safe(bytes, path);
       checkImports(name, bytes, included);
       files.push(entry(path, "original", bytes));
@@ -394,9 +437,12 @@ export async function prepareRun(input: StageInput, existingRun?: string) {
     }
     if (input.request.split("\n").length > 100) throw new StageError("LIMIT", "prompt.txt");
     safe(Buffer.from(input.request), "prompt.txt", true);
-    checkExclusions(files, permissions);
+    checkSubstitutions(files, permissions, assets);
     const replacements = Object.entries(substitutions ?? {}).map(([id, path]) =>
       "For missing " + id + " use the existing app/" + path + " only.");
+    if (references.assets.some(a => a.kind === "image" && a.status !== "downloaded")) {
+      replacements.unshift("HTML, CSS or SVG paths to missing images are references only. Never fetch, read or recreate those images. Use only the listed replacements.");
+    }
     const prompt = Buffer.from(buildPrompt(input.request, references, tokens,
       files.filter(f => f.role === "protected").map(f => f.path.slice(5))) + replacements.join("\n"));
     if (prompt.length > 64000) throw new StageError("LIMIT", "prompt.txt");

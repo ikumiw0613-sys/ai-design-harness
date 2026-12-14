@@ -42,6 +42,9 @@ export const AssetReview = z.strictObject({
   purpose: z.literal("local-gallery-implementation"),
   localUse: scope, externalAI: scope,
   decision: z.enum(["use", "exclude"]),
+  // Explicit declarations for this exact HTML or screenshot hash, never inferred from a scan.
+  includesEmbedded: z.literal(true).optional(),
+  screenshotClear: z.literal(true).optional(),
 });
 export type AssetReview = z.infer<typeof AssetReview>;
 
@@ -144,11 +147,24 @@ export type InputManifest = z.infer<typeof InputManifest>;
 export const PipelineStep = z.enum(["generation-confirmation", "screen", "assets", "tokens", "review", "stage",
   "preflight", "implementation-confirmation", "implement", "validate"]);
 export type PipelineStep = z.infer<typeof PipelineStep>;
+const termination = z.enum(["confirmed", "unconfirmed", "not-started"]);
+export const ValidationCheck = z.strictObject({
+  status: z.enum(["passed", "failed", "not-run", "cancelled"]),
+  termination: termination.optional(),
+  terminationReason: z.enum(["NOT_OBSERVED", "STATE_UNAVAILABLE", "IDENTITY_MISMATCH", "STILL_ACTIVE", "CLI_UNCONFIRMED"]).optional(),
+  exitCode: z.int().nullable(), elapsedMs: count,
+  reason: z.enum(["ISOLATION_UNAVAILABLE", "INVALID_PLAN", "INTEGRITY", "PREVIOUS_FAILURE",
+    "PROCESS_FAILED", "TIMEOUT", "CANCELLED", "OUTPUT_LIMIT", "DIFF_LIMIT", "SAVE"]).optional(),
+}).refine(c => (!c.terminationReason || c.termination === "unconfirmed")
+  && (c.status === "passed" ? !c.reason && (c.exitCode === null || c.exitCode === 0)
+    && (!c.termination || c.termination === "confirmed") : !!c.reason));
+export type ValidationCheck = z.infer<typeof ValidationCheck>;
 export const PipelineProgress = z.strictObject({
   kind: z.literal("pipeline"), runId: RunId, step: PipelineStep, pid: z.int().positive(),
   event: z.enum(["start", "elapsed", "end"]), at: timestamp, elapsedMs: count,
   artifact: z.string().regex(/^stitch-v2-[\w-]{6}$/).optional(),
-});
+  preflight: ValidationCheck.optional(),
+}).refine(e => !e.preflight || (e.step === "preflight" && e.event === "end"));
 export const PhaseError = z.strictObject({
   step: PipelineStep.optional(),
   stitchRun: z.string().regex(/^stitch-v2-[\w-]{6}$/).optional(),
@@ -174,10 +190,23 @@ export const ImplementationOptions = z.strictObject({
 const usage = z.strictObject({
   inputTokens: count.optional(), cachedInputTokens: count.optional(), outputTokens: count.optional(),
 }) satisfies z.ZodType<CodexUsage>;
+export const ArtworkPath = path.regex(/^public\/artworks\/.+\.(svg|png|jpe?g|webp)$/i);
+export const SubstitutionCategory = z.enum(["EXISTING_ARTWORK", "OMITTED"]);
+export const SubstitutionReason = z.enum(["PRESERVE_EXISTING_ARTWORK", "ASSET_UNAVAILABLE", "ASSET_EXCLUDED"]);
+const substitutionItems = z.array(z.strictObject({
+  assetId: identifier, replacement: z.union([SubstitutionCategory, ArtworkPath]), reason: SubstitutionReason,
+})).max(52).refine(items => new Set(items.map(item => item.assetId)).size === items.length);
+export const SubstitutionAnswer = z.strictObject({ substitutions: substitutionItems });
+// A model declaration is neither a user approval nor evidence of a file change.
+const substitutionReport = z.union([
+  z.strictObject({ status: z.literal("reported"), source: z.literal("model"), items: substitutionItems }),
+  z.strictObject({ status: z.enum(["not-reported", "invalid"]) }),
+]);
 export const ImplementationRecord = z.strictObject({
   requestedModel: model, actualModel: model.optional(), exitCode: z.int().nullable(),
   elapsedMs: count, usage: usage.optional(),
-  termination: z.enum(["confirmed", "unconfirmed", "not-started"]),
+  substitutionReport: substitutionReport.optional(),
+  termination,
   error: z.enum(["INVALID_INPUT", "INVALID_PATH", "START_FAILED", "TIMEOUT", "CANCELLED",
     "OUTPUT_LIMIT", "INVALID_JSONL", "PROCESS_FAILED", "TURN_FAILED", "INCOMPLETE", "IO_ERROR",
     "MODEL_UNAVAILABLE", "AUTH", "USAGE_LIMIT"]).optional(),
@@ -198,13 +227,6 @@ export const ProgressEvent = z.strictObject({
   && (e.status === "failed" ? !!e.error : !e.error));
 export type ProgressEvent = z.infer<typeof ProgressEvent>;
 
-export const ValidationCheck = z.strictObject({
-  status: z.enum(["passed", "failed", "not-run", "cancelled"]),
-  exitCode: z.int().nullable(), elapsedMs: count,
-  reason: z.enum(["ISOLATION_UNAVAILABLE", "INVALID_PLAN", "INTEGRITY", "PREVIOUS_FAILURE",
-    "PROCESS_FAILED", "TIMEOUT", "CANCELLED", "OUTPUT_LIMIT", "DIFF_LIMIT", "SAVE"]).optional(),
-}).refine(c => c.status === "passed" ? !c.reason && (c.exitCode === null || c.exitCode === 0) : !!c.reason);
-export type ValidationCheck = z.infer<typeof ValidationCheck>;
 export const FileChange = z.strictObject({
   path: InputPath, kind: z.enum(["added", "modified", "deleted"]),
   before: hash.nullable(), after: hash.nullable(),
@@ -225,11 +247,13 @@ export const PipelineResult = z.strictObject({
   runId: RunId, status: Terminal, startedAt: timestamp, finishedAt: timestamp, elapsedMs: count,
   requestedModel: model.optional(), actualModel: model.optional(), usage: usage.optional(),
   downloadedAssets: count, missingAssets: count, changedFiles: z.array(InputPath),
+  warnings: z.tuple([z.literal("NO_CHANGES")]).optional(),
   error: PhaseError.optional(),
 }).refine(r => (!r.validation || (r.runId === r.validation.runId &&
   (r.status !== "completed" || (Object.values(r.validation.checks).every(c => c.status === "passed")
     && r.validation.checks.test.exitCode === 0 && r.validation.checks.typecheck.exitCode === 0
     && r.validation.checks.build.exitCode === 0))))
+  && (!r.warnings || (r.status === "completed" && r.changedFiles.length === 0 && r.validation?.changes.length === 0))
   && Date.parse(r.finishedAt) - Date.parse(r.startedAt) === r.elapsedMs
   && (r.status === "failed" ? !!r.error : !r.error));
 export type PipelineResult = z.infer<typeof PipelineResult>;

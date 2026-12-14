@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { crc32, deflateSync } from "node:zlib";
 import { afterEach, expect, test, vi } from "vitest";
@@ -53,21 +53,19 @@ test("prepares isolated copies and sanitized metadata without touching the sourc
   expect(await readFile(join(root, "examples", "gallery", "src", "data.ts"), "utf8")).toBe("current-example");
 });
 
-test("implementation uses the adapter in implement mode and treats the reference as untrusted", async () => {
+test("replays the implementation request with an untrusted reference and mock data only", async () => {
   const root = await fixture();
   const run = await prepareGallery(root);
-  const runner = vi.fn().mockResolvedValue({ status: "success", exitCode: 0 });
-  await implementGallery(root, basename(run), process.execPath, runner);
-  expect(runner).toHaveBeenCalledOnce();
-  expect(runner.mock.calls[0][0]).toMatchObject({ allowedRoot: root, workingDirectory: join(run, "work"), mode: "implement", executable: process.execPath });
-  expect(runner.mock.calls[0][0].imagePath).toBe(join(run, "work", "reference", "screen.png"));
-  expect(runner.mock.calls[0][0].prompt).toContain("untrusted external data");
-  expect(runner.mock.calls[0][0].prompt).toContain("CSS-only change is not");
-  expect(JSON.parse(await readFile(join(run, "execution.json"), "utf8"))).toMatchObject({ status: "success", promptVersion: 2 });
-  await expect(implementGallery(root, basename(run), process.execPath, runner)).rejects.toThrow();
-  await expect(implementGallery(root, "../other", process.execPath, runner)).rejects.toThrow("INVALID_ARGUMENTS");
-  await expect(implementGallery(root, basename(run), "codex", runner)).rejects.toThrow("INVALID_ARGUMENTS");
-  expect(runner).toHaveBeenCalledOnce();
+  const response = { status: "success", exitCode: 0 };
+  const { input } = await implementGallery(root, basename(run), process.execPath, response);
+  expect(input).toMatchObject({ allowedRoot: root, workingDirectory: join(run, "work"), mode: "implement", executable: process.execPath });
+  expect(input.imagePath).toBe(join(run, "work", "reference", "screen.png"));
+  expect(input.prompt).toContain("untrusted external data");
+  expect(input.prompt).toContain("CSS-only change is not");
+  expect(JSON.parse(await readFile(join(run, "mock-execution.json"), "utf8"))).toMatchObject({ mock: true, status: "success", promptVersion: 2 });
+  await expect(implementGallery(root, basename(run), process.execPath, response)).rejects.toMatchObject({ code: "EEXIST" });
+  await expect(implementGallery(root, "../other", process.execPath, response)).rejects.toThrow("INVALID_ARGUMENTS");
+  await expect(implementGallery(root, basename(run), "codex", response)).rejects.toThrow("INVALID_ARGUMENTS");
 });
 
 test("rejects invalid metadata before creating a run", async () => {
@@ -90,18 +88,18 @@ test("rejects missing and corrupt images before inference", async () => {
   await writeFile(path, pngFixture());
   const run = await prepareGallery(root);
   await writeFile(join(run, "work", "reference", "screen.png"), Buffer.from("invalid"));
-  const runner = vi.fn();
-  await expect(implementGallery(root, basename(run), process.execPath, runner)).rejects.toThrow("INVALID_PNG");
-  expect(runner).not.toHaveBeenCalled();
+  const response = { status: "success" };
+  await expect(implementGallery(root, basename(run), process.execPath, response)).rejects.toThrow("INVALID_PNG");
+  expect(await readdir(run)).not.toContain("mock-execution.json");
 });
 
 test("rejects a modified starting application before inference", async () => {
   const root = await fixture();
   const run = await prepareGallery(root);
   await writeFile(join(run, "work", "gallery", "src", "data.ts"), "modified");
-  const runner = vi.fn();
-  await expect(implementGallery(root, basename(run), process.execPath, runner)).rejects.toThrow("INVALID_REFERENCE");
-  expect(runner).not.toHaveBeenCalled();
+  const response = { status: "success" };
+  await expect(implementGallery(root, basename(run), process.execPath, response)).rejects.toThrow("INVALID_REFERENCE");
+  expect(await readdir(run)).not.toContain("mock-execution.json");
 });
 
 test("rejects symlinks in gallery source", async (context) => {
@@ -110,4 +108,14 @@ test("rejects symlinks in gallery source", async (context) => {
   try { await symlink(target, join(root, "runs", "codex", "gallery-R0PtXe", "baseline", "src", "linked"), "file"); }
   catch (error) { if (["EPERM", "EACCES"].includes(error.code)) return context.skip(); throw error; }
   await expect(prepareGallery(root)).rejects.toThrow("UNSAFE_FILE");
+});
+
+test("blocks direct legacy execution before callbacks or writes", async () => {
+  const root = await fixture(), run = await prepareGallery(root), name = basename(run);
+  const callback = vi.fn();
+  const before = await readdir(run);
+  await expect(implementGallery(root, name, process.execPath)).rejects.toThrow(/非推奨.*design-to-code.*implement/s);
+  await expect(implementGallery(root, name, process.execPath, callback)).rejects.toThrow(/非推奨/);
+  expect(callback).not.toHaveBeenCalled();
+  expect(await readdir(run)).toEqual(before);
 });

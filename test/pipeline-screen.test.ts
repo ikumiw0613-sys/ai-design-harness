@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { collectAssets, resolveAssetPath } from "../src/pipeline/assets.js";
 import { AssetManifest } from "../src/pipeline/schema.js";
+import { digest, galleryMock, grayscaleJpeg } from "./fixtures/st011-gallery/mock.js";
 import { acquireScreen } from "../src/pipeline/screen.js";
 
 const html = "<html><main>作品一覧</main></html>";
@@ -74,6 +75,46 @@ it("uses only the selected screen's verified PNG", async () => {
     bundle: { screenshotPath: "screen.png", assets: [{}, { width: 1, height: 1, status: "downloaded" }] } });
 });
 
+it("stops a streamed PNG response at the byte limit instead of returning a partial screen", async () => {
+  const cancel = vi.fn();
+  const chunk = Buffer.alloc(1024, 32);
+  let pulls = 0;
+  const mock = fixture(() => new Response(new ReadableStream({
+    pull(controller) {
+      if (++pulls <= 8) controller.enqueue(chunk);
+      else controller.close();
+    },
+    cancel,
+  }), { headers: { "content-type": "application/json", "content-length": "1" } }));
+  mock.canvas[0] = { ...node, screenshotUri: "screens/one/view.png" };
+  const result = await acquireScreen(reuse, { ...mock.options, bodyLimitBytes: 2048 });
+  expect(result).toMatchObject({ status: "failed", error: { phase: "fetching", code: "RESPONSE", reason: "LIMIT" } });
+  expect(cancel).toHaveBeenCalledOnce();
+  expect(pulls).toBeLessThan(8);
+  expect(mock.files).toEqual([node.sourceUri, "screens/one/view.png"]);
+});
+
+it.each(["initialize", "tools/list", "project_list", "canvas_list", "conversation_send_message", "file_get"])(
+  "rejects an oversized %s reply without repeating requests", async target => {
+    const mock = fixture();
+    const fetch = vi.fn<typeof globalThis.fetch>(async (url, init) => {
+      const { method, params } = JSON.parse(String(init?.body));
+      const response = await mock.options.fetch(url, init);
+      if ((params?.name ?? method) !== target) return response;
+      return Response.json({ secret: "private-response".repeat(150) });
+    });
+    const result = await acquireScreen(target === "conversation_send_message" ? generate : reuse,
+      { ...mock.options, fetch, bodyLimitBytes: 2048 });
+    expect(result).toMatchObject({ status: "failed", error: { code: "RESPONSE", reason: "LIMIT" } });
+    expect(JSON.stringify(result)).not.toMatch(/private-response|unit-test-only/);
+    const methods = fetch.mock.calls.map(([, init]) => {
+      const { method, params } = JSON.parse(String(init?.body));
+      return params?.name ?? method;
+    });
+    expect(methods.at(-1)).toBe(target);
+    expect(methods.filter(name => name === target)).toHaveLength(1);
+  });
+
 it("blocks a different screen's advertised image", async () => {
   const mock = fixture();
   mock.canvas[0] = { ...node, screenshotUri: "screens/two/view.png" };
@@ -117,11 +158,35 @@ it("requires explicit ID confirmation on resume without regenerating", async () 
   expect(mock.calls.filter(name => name === "conversation_send_message")).toHaveLength(1);
 });
 
-// A minimal, constant grayscale JPEG (same marker layout as the probe fixtures).
+it.each([false, true])("collects ST-011 without granting permissions (JPEG=%s)", async withJpeg => {
+  const jpeg = withJpeg ? grayscaleJpeg() : undefined;
+  const mock = galleryMock(jpeg ? { name: "gray.jpg", bytes: jpeg, width: 2, height: 1, alt: "Gray" } : undefined);
+  const { projectId, screenId, sourceUri, jpegPath } = mock;
+  const options = { fetch: mock.fetchMock, outputDirectory, env: { STITCH_API_KEY: "unit-test-only" } };
+  const screen = await acquireScreen({ mode: "reuse", projectId, screenId }, options);
+  if (screen.status !== "partial") throw new Error("expected missing screenshot");
+  const { manifest: assets, status, embedded } = await collectAssets(screen, options);
+  expect(status).toBe("needs-review");
+  expect(embedded.sort()).toEqual(["inline-css", "inline-svg"]);
+  expect(mock.files).toEqual(withJpeg ? [sourceUri, sourceUri, jpegPath] : [sourceUri]);
+  const saved = readFileSync(join(screen.directory, "asset-manifest.json"), "utf8");
+  expect(AssetManifest.parse(JSON.parse(saved))).toEqual(assets);
+  expect(assets.assets).toHaveLength(withJpeg ? 3 : 2);
+  const text = readFileSync(join(screen.directory, "screen.html"), "utf8");
+  expect(text).toEqual(mock.content);
+  expect(text.match(/<li>/g)).toHaveLength(12);
+  if (!jpeg) return;
+  expect(jpegPath).toBe("screens/" + screenId + "/gray.jpg");
+  const image = assets.assets.find(a => a.id === "asset-1");
+  expect(image).toMatchObject({ kind: "image", usage: "img-src", required: true, status: "downloaded",
+    sourcePath: jpegPath, localPath: "assets/asset-1.jpg", mimeType: "image/jpeg", width: 2,
+    height: 1, sizeBytes: jpeg.length, sha256: digest(jpeg),
+    terms: { localUse: "unknown", redistribution: "unknown" } });
+  expect(digest(readFileSync(join(screen.directory, image!.localPath!)))).toBe(digest(jpeg));
+});
+
 function photo(path: string) {
-  const table = (id: number) => Buffer.concat([Buffer.from([255, 196, 0, 20, id, 1]), Buffer.alloc(16)]);
-  const bytes = Buffer.concat([Buffer.from("ffd8ffdb004300", "hex"), Buffer.alloc(64, 1),
-    Buffer.from("ffc0000b080001000201011100", "hex"), table(0), table(16), Buffer.from("ffda0008010100003f003fffd9", "hex")]);
+  const bytes = grayscaleJpeg();
   return { path, mimeType: "image/jpeg", data: bytes.toString("base64"), contentSizeBytes: String(bytes.length) };
 }
 
@@ -178,8 +243,27 @@ it("never sends external or unverified paths, or persists raw references", async
   expect(p.calls).not.toContain("conversation_send_message");
   expect(p.files).toEqual([]);
   expect(JSON.stringify(result)).not.toMatch(/private|remote\.invalid|base64/);
+  expect(result.embedded).toContain("inline-svg");
   expect(result.manifest.assets.map(a => a.usage)).toEqual(expect.arrayContaining(
-    ["data-uri", "inline-svg", "stylesheet", "icon-link", "css-font"]));
+    ["data-uri", "stylesheet", "icon-link", "css-font"]));
+});
+
+it("keeps inline SVG and CSS with the HTML and discovers independent SVG image references", async () => {
+  const p = await page('<svg><use href="#shape"/><rect fill="url(#paint)"/>' +
+    '<image xlink:href="a.jpg"/></svg><style>.a{background:url(#paint)}</style><div style="background:url(a.jpg)">');
+  const result = await p.collect();
+  expect(result.embedded).toEqual(["inline-svg", "inline-css"]);
+  expect(result.manifest.assets.slice(2)).toMatchObject([
+    { kind: "image", required: true, status: "downloaded", references: [{ usage: "svg-href" }, { usage: "css-url" }] },
+  ]);
+  expect(p.files).toEqual([node.sourceUri, "screens/one/a.jpg"]);
+});
+
+it.each(['<svg><image href="data:image/png;base64,AA=="/></svg>',
+  '<div style="background:url(data:image/svg+xml,%3Csvg%2F%3E)">'])("stops on inseparable data in %s", async body => {
+  const p = await page(body);
+  expect(await p.collect()).toMatchObject({ status: "failed", manifest: { stopReason: "INVALID" } });
+  expect(p.files).toEqual([]);
 });
 
 it("reports optional or undecided missing resources for review", async () => {
