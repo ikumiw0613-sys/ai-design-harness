@@ -79,6 +79,15 @@ const tools = {
 };
 export function galleryPlan(manifest: InputManifest, files: Snapshot) {
   if (manifest.validationPlan !== "creative-gallery-v1" || [...files.values()].some(f => f.sensitive)) return false;
+  // New JPEG files must come from staged, approved image bytes. Existing Gallery originals stay protected.
+  for (const [path, file] of files) {
+    if (manifest.assetReviews?.some(r => r.decision === "exclude" && r.sha256 === file.sha256)) return false;
+    if (!/^src\/.+\.jpe?g$/i.test(path)) continue;
+    if (manifest.files.some(f => f.role === "original" && f.path === manifest.target + "/" + path && f.sha256 === file.sha256)) continue;
+    if (!manifest.files.some(f => f.role === "reference" && f.path.startsWith("work/reference/assets/")
+      && f.sha256 === file.sha256) || !manifest.assetReviews?.some(r => r.decision === "use"
+        && r.localUse === "allowed" && r.externalAI === "allowed" && r.sha256 === file.sha256)) return false;
+  }
   for (const entry of manifest.files) {
     if (entry.role === "protected" && entry.path.startsWith("work/app/")
       && files.get(entry.path.slice(9))?.sha256 !== entry.sha256) return false;

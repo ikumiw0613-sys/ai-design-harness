@@ -5,10 +5,10 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { readRun } from "./records.js";
 import { RunId, type ValidationCheck } from "./schema.js";
-import { appSnapshot, directory, verifyInputs } from "./stage.js";
+import { approvedInputs, appSnapshot, directory, verifyInputs } from "./stage.js";
 import { captureContainer, diff, galleryPlan, type Isolation } from "./validate.js";
 
-const conditions = {
+export const conditions = {
   url: "http://127.0.0.1:4173/",
   viewports: [{ name: "desktop", width: 1440, height: 900 }, { name: "mobile", width: 390, height: 844 }],
   context: { locale: "ja-JP", timezoneId: "Asia/Tokyo", deviceScaleFactor: 1,
@@ -18,10 +18,15 @@ const conditions = {
 
 // Fixed exit codes from the image. Never persist raw application or browser diagnostics.
 const failures: Record<number, string> = { 10: "BUILD", 11: "SERVER", 12: "BROWSER", 13: "PAGE" };
+const imageEvidence = z.strictObject({
+  position: z.boolean(), loaded: z.boolean(), visible: z.boolean(),
+  sha256: z.string().regex(/^[a-f0-9]{64}$/).nullable(),
+});
 const output = z.strictObject({
   chromium: z.string().regex(/^\d+(\.\d+){1,4}$/),
   shots: z.array(z.strictObject({
     name: z.enum(["desktop", "mobile"]), png: z.string().max(10 * 1024 * 1024),
+    image: imageEvidence.optional(),
     checks: z.strictObject({
       javascriptErrors: z.int().nonnegative(), pageErrors: z.int().nonnegative(),
       brokenImages: z.int().nonnegative(), horizontalOverflow: z.boolean(),
@@ -35,6 +40,7 @@ export function completedInputs(root: string, runId: string) {
   const { status, result } = readRun(runs, runId);
   if (status !== "completed" || !result?.validation) throw new Error("NOT_COMPLETED");
   const manifest = verifyInputs(root, runId, "after");
+  if (manifest.assetReviews?.some(r => r.requiredPlacement)) approvedInputs(root, runId, manifest);
   const before = appSnapshot(dir, "baseline/app");
   const after = appSnapshot(dir, "work/app");
   const comparison = diff(before, after);
@@ -44,7 +50,7 @@ export function completedInputs(root: string, runId: string) {
 }
 
 type Options = { root: string; runId: string; isolation: Isolation; signal?: AbortSignal; improvementId?: string };
-type Shot = { file: string; sha256: string; checks: z.infer<typeof output>["shots"][number]["checks"] };
+type Shot = { image?: z.infer<typeof imageEvidence>; file: string; sha256: string; checks: z.infer<typeof output>["shots"][number]["checks"] };
 
 // One fresh directory per attempt. Only a successful report represents a complete set.
 export async function captureRun({ root, runId, isolation, signal, improvementId }: Options) {
@@ -60,6 +66,9 @@ export async function captureRun({ root, runId, isolation, signal, improvementId
     return { status: "failed", reason: "INVALID_RUN_OR_INPUT" } as const;
   }
   const path = relative(root, dest).split(sep).join("/");
+  const required = snapshots.manifest.assetReviews?.find(r => r.requiredPlacement);
+  const copy = required && [...snapshots.after].find(([name, f]) =>
+    /^src\/.+\.jpe?g$/i.test(name) && f.sha256 === required.sha256)?.[0];
   const shots: Shot[] = [];
   const attempts: ValidationCheck[] = [];
   let chromium: string | undefined;
@@ -70,7 +79,8 @@ export async function captureRun({ root, runId, isolation, signal, improvementId
     if (!run) throw new Error();
     for (const phase of ["before", "after"] as const) {
       reason = "PROCESS_FAILED";
-      const response = await run(snapshots[phase], JSON.stringify(conditions), signal);
+      const verifyFirstCard = phase === "after" && !!required;
+      const response = await run(snapshots[phase], JSON.stringify(verifyFirstCard ? { ...conditions, verifyFirstCard } : conditions), signal);
       attempts.push(response.check);
       if (response.check.status !== "passed") {
         reason = failures[response.check.exitCode ?? -1] ?? response.check.reason ?? reason;
@@ -90,7 +100,7 @@ export async function captureRun({ root, runId, isolation, signal, improvementId
         const file = phase + "-" + view.name + ".png";
         reason = "SAVE";
         writeFileSync(join(dest, file), png, { flag: "wx", mode: 0o600 });
-        shots.push({ file, sha256: createHash("sha256").update(png).digest("hex"), checks: shot.checks });
+        shots.push({ file, image: shot.image, sha256: createHash("sha256").update(png).digest("hex"), checks: shot.checks });
         reason = "INVALID_CAPTURE";
       }
     }
@@ -100,9 +110,18 @@ export async function captureRun({ root, runId, isolation, signal, improvementId
   } catch {
     status = signal?.aborted || reason === "CANCELLED" ? "cancelled" : "failed";
   }
+  // A successful capture is evidence, not a design pass. Old workers without evidence fail closed.
+  const verified = status === "captured" && required && copy && conditions.viewports.every(view => {
+    const image = shots.find(s => s.file === "after-" + view.name + ".png")?.image;
+    return image?.position && image.loaded && image.visible && image.sha256 === required.sha256;
+  });
+  const imageValidation = required
+    ? { assetId: required.id, placement: required.requiredPlacement, expectedSha256: required.sha256,
+      file: copy ?? null, status: verified ? "passed" : "failed" }
+    : { status: "not-required" };
   const report = { schemaVersion: 1, runId, status, directory: path,
     reason: status === "captured" ? undefined : reason, imageId: isolation.imageId, chromium,
-    conditions, attempts, shots };
+    conditions, attempts, shots, imageValidation };
   try {
     writeFileSync(join(dest, "capture.json"), JSON.stringify(report, null, 2) + "\n", { flag: "wx", mode: 0o600 });
   } catch { return { status: "failed", reason: "SAVE" } as const; }

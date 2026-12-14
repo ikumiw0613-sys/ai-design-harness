@@ -27,6 +27,7 @@ export const execution = z.strictObject({
 const design = execution.partial().extend({
   target: z.string().min(1), projectId: DesignBundle.shape.projectId,
   prompt: z.string().trim().min(1).max(8000).optional(), screenId: DesignBundle.shape.screenId.optional(),
+  requireFirstImage: AssetReview.shape.id.optional(),
   resume: RunId.optional(), prepareOnly: z.boolean().optional(), dryRun: z.boolean().optional(),
 }).refine(o => [o.prompt, o.screenId, o.resume].filter(Boolean).length === 1 && !(o.dryRun && o.prepareOnly));
 const idOnly = z.strictObject({ run: RunId });
@@ -373,6 +374,17 @@ export async function runPipeline(command: CommandName, raw: unknown, io: Pipeli
     if (tokens.status === "failed" && !tokens.warnings.includes("NOT_PROVIDED")) throw new Stop("INTEGRITY");
     step("review");
     const permissions = await review(manifest, ask, confirm, candidates, collected.embedded);
+    if (input.requireFirstImage) {
+      const image = manifest.assets.find(a => a.id === input.requireFirstImage && a.kind === "image");
+      const approval = permissions.assetReviews.find(r => r.id === input.requireFirstImage);
+      if (!image || image.mimeType !== "image/jpeg" || approval?.decision !== "use" || !mayUse(image, approval)) {
+        throw new Stop("TERMS");
+      }
+      await confirm("【必須表示の承認】" + label(image) + " SHA-256 " + approval.sha256
+        + "\n一覧の先頭作品 01（Quiet Shapes / Mika Sato、#work-01）の画像をこの JPEG に差し替えます。"
+        + "作品データ・詳細画面は維持します。配置を承認する場合のみ入力してください。", "place");
+      approval.requiredPlacement = "work-01";
+    }
     let acceptedTokenReport;
     if (tokens.status !== "complete") {
       acceptedTokenReport = sha(readFileSync(join(screen.directory, "tokens.json")));

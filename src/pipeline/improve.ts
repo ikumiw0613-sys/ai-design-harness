@@ -108,6 +108,10 @@ export async function improve(raw: unknown, io: PipelineIO) {
         throw new Error();
       }
       reason = "INTEGRITY";
+      if (phase === "after" && capture.imageValidation.status === "failed") {
+        reason = "REQUIRED_IMAGE_FAILED";
+        throw new Error();
+      }
       const shots = capture.shots.filter(s => s.file.startsWith("after-"));
       const review = directory(directory(root, location), phase, true);
       const images = shots.map(s => join(review, s.file));
@@ -142,7 +146,8 @@ export async function improve(raw: unknown, io: PipelineIO) {
       for (const [path, bytes] of files) write(directory(root, location + "/" + phase), path, bytes);
       const response = await runCodex({ mode: "review", executable: codexExecutable, allowedRoot: root,
         workingDirectory: review, model: reviewModel, timeoutMs: 900000, signal,
-        imagePath: images[0], additionalImages: images.slice(1), prompt: reviewPrompt(request, method, shots) });
+        imagePath: images[0], additionalImages: images.slice(1), prompt: reviewPrompt(request, method, shots)
+          + (capture.imageValidation.placement ? "\nRequired first card image check: " + capture.imageValidation.status : "") });
       calls.push({ phase, model: reviewModel, elapsedMs: response.elapsedMs, usage: response.usage });
       if (response.status !== "success" || response.exitCode !== 0) {
         reason = response.error ?? "REVIEW_FAILED";

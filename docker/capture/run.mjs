@@ -1,10 +1,46 @@
 // Trusted image entry point. Only the bounded JSON result goes to stdout.
+import { createHash } from "node:crypto";
 import { build, preview } from "/opt/gallery/node_modules/vite/dist/node/index.js";
 
 process.env.PLAYWRIGHT_BROWSERS_PATH = "0";
 const { chromium } = await import("playwright-core");
 const conditions = JSON.parse(process.argv[2]);
 const { url, timeoutMs } = conditions;
+
+// Observe the actual selected resource, never fetch a replacement to prove usage.
+async function firstCard(page, responses) {
+  const target = await page.evaluate(async () => {
+    const cards = document.querySelectorAll("#root article");
+    const buttons = document.querySelectorAll("#root button#work-01");
+    const images = buttons[0]?.querySelectorAll("img");
+    if (buttons.length !== 1 || !cards[0]?.contains(buttons[0]) || images.length !== 1
+      || buttons[0].getAttribute("aria-label") !== "View Quiet Shapes by Mika Sato") return null;
+    const img = images[0];
+    let loaded = false;
+    try {
+      await img.decode();
+      loaded = img.complete && img.naturalWidth > 0 && img.naturalHeight > 0;
+    } catch { /* failed decode */ }
+    const rect = img.getBoundingClientRect();
+    const left = Math.max(0, rect.left), top = Math.max(0, rect.top);
+    const right = Math.min(innerWidth, rect.right), bottom = Math.min(innerHeight, rect.bottom);
+    const visible = img.checkVisibility({ opacityProperty: true, visibilityProperty: true })
+      && right - left >= 2 && bottom - top >= 2
+      && document.elementFromPoint((left + right) / 2, (top + bottom) / 2) === img;
+    return { src: img.currentSrc, loaded, visible };
+  });
+  if (!target) return { position: false, loaded: false, visible: false, sha256: null };
+  const { src, loaded, visible } = target;
+  let sha256 = null;
+  if (loaded) {
+    const response = responses.get(src);
+    // Vite can inline small JPEGs. Neither URLs nor image bodies leave this check.
+    const bytes = src.startsWith("data:image/jpeg;base64,") ? Buffer.from(src.slice(src.indexOf(",") + 1), "base64")
+      : response?.ok() ? await response.body() : undefined;
+    if (bytes) sha256 = createHash("sha256").update(bytes).digest("hex");
+  }
+  return { position: true, loaded, visible, sha256 };
+}
 
 async function shoot(browser, { name, width, height }) {
   const context = await browser.newContext({ ...conditions.context, viewport: { width, height } });
@@ -21,7 +57,11 @@ async function shoot(browser, { name, width, height }) {
     }
     page.on("pageerror", () => checks.javascriptErrors++);
     page.on("requestfailed", failed);
-    page.on("response", response => { if (response.status() >= 400) failed(response.request()); });
+    const responses = new Map();
+    page.on("response", response => {
+      if (response.status() >= 400) failed(response.request());
+      if (conditions.verifyFirstCard && response.request().resourceType() === "image") responses.set(response.url(), response);
+    });
     async function render() {
       const response = await page.goto(url, { waitUntil: "load", timeout: timeoutMs });
       if (!response?.ok() || page.url() !== url) throw new Error("navigation");
@@ -43,7 +83,8 @@ async function shoot(browser, { name, width, height }) {
         fullPage: conditions.fullPage, timeout: timeoutMs });
       if (page.url() !== url) throw new Error("navigation");
       checks.brokenImages = failedImages.size;
-      return { name, checks, png: png.toString("base64") };
+      const image = conditions.verifyFirstCard ? await firstCard(page, responses) : undefined;
+      return { name, checks, image, png: png.toString("base64") };
     }
     return await Promise.race([render(), new Promise((_, reject) => {
       timer = setTimeout(() => reject(new Error("timeout")), timeoutMs);

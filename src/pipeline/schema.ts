@@ -45,6 +45,8 @@ export const AssetReview = z.strictObject({
   // Explicit declarations for this exact HTML or screenshot hash, never inferred from a scan.
   includesEmbedded: z.literal(true).optional(),
   screenshotClear: z.literal(true).optional(),
+  // Only an explicit placement approval can override the original card artwork.
+  requiredPlacement: z.literal("work-01").optional(),
 });
 export type AssetReview = z.infer<typeof AssetReview>;
 
@@ -142,6 +144,7 @@ export const InputManifest = z.strictObject({
   decisions: z.record(identifier, z.enum(["required", "optional"])),
   acceptedTokenReport: hash.optional(),
 }).refine(m => new Set(m.files.map(f => f.path.toLowerCase())).size === m.files.length
+  && (m.assetReviews?.filter(r => r.requiredPlacement).length ?? 0) <= 1
   && (!m.assetReviews || new Set(m.assetReviews.map(r => r.id)).size === m.assetReviews.length));
 export type InputManifest = z.infer<typeof InputManifest>;
 

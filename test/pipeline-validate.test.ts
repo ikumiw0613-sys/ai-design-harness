@@ -6,6 +6,7 @@ import { PassThrough } from "node:stream";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { readRun, transition } from "../src/pipeline/records.js";
 import { ownAsset } from "./asset-review.js";
+import { digest, grayscaleJpeg } from "./fixtures/st011-gallery/mock.js";
 import { prepareRun } from "../src/pipeline/stage.js";
 import { extractDesignTokens } from "../src/pipeline/tokens.js";
 import { PipelineResult, ValidationCheck } from "../src/pipeline/schema.js";
@@ -609,4 +610,53 @@ it.each([
     expect(reviews[0][2].cwd).not.toBe(reviews[1][2].cwd);
     for (const [, args] of reviews) expect(args.filter((a: string) => a === "--image")).toHaveLength(mode === "image" ? 3 : 2);
   }
+});
+
+it.each(["displayed", "optional", "missing-file", "copy-only", "wrong-image", "wrong-card", "broken", "hidden", "old-worker"])(
+  "reports image placement independently of functional validation (%s)", async mode => {
+    const before = inventory(join(root, "gallery"));
+    const jpeg = grayscaleJpeg(), sha256 = digest(jpeg);
+    const design = join(root, "artifacts/test");
+    const html = '<html><img src="photo.jpg"></html>';
+    const manifest = JSON.parse(readFileSync(join(design, "asset-manifest.json"), "utf8"));
+    Object.assign(manifest.assets[0], { sha256: hash(html), sizeBytes: html.length });
+    manifest.assets.push({ ...manifest.assets[0], id: "photo", kind: "image", usage: "img-src", sourcePath: "home/photo.jpg",
+      localPath: "assets/photo.jpg", width: 2, height: 1, mimeType: "image/jpeg", sha256, sizeBytes: jpeg.length });
+    mkdirSync(join(design, "assets"));
+    writeFileSync(join(design, "assets/photo.jpg"), jpeg);
+    writeFileSync(join(design, "asset-manifest.json"), JSON.stringify(manifest));
+    writeFileSync(join(design, "screen.html"), html);
+    const staged = await prepareRun({ root, target: "gallery", designDirectory: "artifacts/test", request: "Gallery",
+      assetReviews: [ownAsset("html", hash(html)), { ...ownAsset("photo", sha256),
+        requiredPlacement: mode === "optional" ? undefined : "work-01" }],
+      acceptedTokenReport: hash(readFileSync(join(design, "tokens.json"), "utf8")) });
+    expect(staged.status).toBe("prepared");
+    runId = staged.runId;
+    start();
+    if (!["optional", "missing-file"].includes(mode)) writeFileSync(join(staged.directory, "work/app/src/photo.jpg"), jpeg);
+    expect((await validateRun(options())).status).toBe("completed");
+    const output = captureOutput();
+    const shots = output.shots.map(shot => ({ ...shot, image: ["old-worker", "optional", "copy-only"].includes(mode)
+      ? undefined : { loaded: mode !== "broken", visible: mode !== "hidden" || shot.name === "desktop",
+        position: mode !== "wrong-card", sha256: mode === "wrong-image" ? hash("different") : sha256 } }));
+    spawn.mockReset().mockImplementationOnce(() => child(0, stream => stream.end(JSON.stringify(output))))
+      .mockImplementationOnce(() => child(0, stream => stream.end(JSON.stringify({ ...output, shots }))));
+    const print = vi.fn();
+    const exit = await runCli(["capture", "--run", runId, "--docker-executable", isolation.dockerExecutable,
+      "--image-id", isolation.imageId], { root, signal: new AbortController().signal, print });
+    const report = print.mock.calls[0][0];
+    const expected = mode === "optional" ? "not-required" : mode === "displayed" ? "passed" : "failed";
+    expect(exit).toBe(expected === "failed" ? 1 : 0);
+    expect(report.status).toBe("captured");
+    expect(JSON.parse(readFileSync(join(root, report.directory, "capture.json"), "utf8")).imageValidation.status).toBe(expected);
+    expect(state().status).toBe("completed");
+    expect(inventory(join(root, "gallery"))).toEqual(before);
+  });
+
+it("refuses an unapproved JPEG even if the implementation copied it into src", async () => {
+  start();
+  writeFileSync(join(app, "src/unknown.jpg"), grayscaleJpeg());
+  expect((await validateRun(options())).status).toBe("failed");
+  expect(state().result?.validation?.checks.test.reason).toBe("INVALID_PLAN");
+  expect(spawn).not.toHaveBeenCalled();
 });
