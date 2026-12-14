@@ -29,7 +29,7 @@ const output = z.strictObject({
   })).length(2),
 });
 
-function inputs(root: string, runId: string) {
+export function completedInputs(root: string, runId: string) {
   const runs = directory(root, "runs/codex");
   const dir = directory(runs, RunId.parse(runId));
   const { status, result } = readRun(runs, runId);
@@ -40,21 +40,22 @@ function inputs(root: string, runId: string) {
   const comparison = diff(before, after);
   if (!galleryPlan(manifest, before) || !galleryPlan(manifest, after) || comparison.limited
     || !isDeepStrictEqual(comparison.changes, result.validation.changes)) throw new Error("INTEGRITY");
-  return { dir, before, after };
+  return { dir, before, after, manifest, comparison };
 }
 
-type Options = { root: string; runId: string; isolation: Isolation; signal?: AbortSignal };
+type Options = { root: string; runId: string; isolation: Isolation; signal?: AbortSignal; improvementId?: string };
 type Shot = { file: string; sha256: string; checks: z.infer<typeof output>["shots"][number]["checks"] };
 
 // One fresh directory per attempt. Only a successful report represents a complete set.
-export async function captureRun({ root, runId, isolation, signal }: Options) {
+export async function captureRun({ root, runId, isolation, signal, improvementId }: Options) {
   if (!/^sha256:[a-f0-9]{64}$/.test(isolation.imageId)) return { status: "failed", reason: "INVALID_IMAGE_ID" } as const;
-  let snapshots: ReturnType<typeof inputs>;
+  let snapshots: ReturnType<typeof completedInputs>;
   let dest: string;
   try {
     root = realpathSync(root);
-    snapshots = inputs(root, runId);
-    dest = mkdtempSync(join(directory(snapshots.dir, "screenshots", true), "capture-"));
+    snapshots = completedInputs(root, runId);
+    const owner = improvementId ? directory(root, "runs/improvements/" + RunId.parse(improvementId)) : snapshots.dir;
+    dest = mkdtempSync(join(directory(owner, "screenshots", true), "capture-"));
   } catch {
     return { status: "failed", reason: "INVALID_RUN_OR_INPUT" } as const;
   }
@@ -94,7 +95,7 @@ export async function captureRun({ root, runId, isolation, signal }: Options) {
       }
     }
     reason = "INTEGRITY";
-    inputs(root, runId);
+    completedInputs(root, runId);
     status = "captured";
   } catch {
     status = signal?.aborted || reason === "CANCELLED" ? "cancelled" : "failed";
