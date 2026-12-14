@@ -27,6 +27,7 @@ export async function runCli(argv: string[], io: PipelineIO) {
     .option("--prompt <text>", "generate one design")
     .option("--screen-id <id>", "reuse an existing screen")
     .option("--resume <run-id>", "check a pending pipeline run without generating again")
+    .option("--require-first-image <asset-id>", "request separate approval to display this JPEG on Gallery card 01")
     .option("--prepare-only", "review assets and stage inputs without sending them to Codex")
     .option("--dry-run", "show a local plan only"));
   design.addHelpText("after", "\n素材は同じ出所・条件のものをまとめて確認します。第三者素材は個別に確認します。"
@@ -52,7 +53,8 @@ export async function runCli(argv: string[], io: PipelineIO) {
       const result = await captureRun({ root: io.root, runId: options.run, signal: io.signal,
         isolation: { dockerExecutable: options.dockerExecutable, imageId: options.imageId } });
       io.print(result);
-      code = result.status === "captured" ? 0 : result.status === "cancelled" ? 130 : 1;
+      code = result.status === "captured" && result.imageValidation.status !== "failed" ? 0
+        : result.status === "cancelled" ? 130 : 1;
     });
   for (const command of [design, implement, status]) {
     command.allowExcessArguments(false).action(async () => {

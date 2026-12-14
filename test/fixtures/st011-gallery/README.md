@@ -15,7 +15,7 @@
 
 ## 自動テストと手動素材の区別
 
-自動テストは既存の `grayscaleJpeg()` で 2 × 1 px の単色 JPEG をバイト列から組み立てます。外部画像や手動素材の画素は使用しません。`sunrise.jpg` は Git 管理外のローカル専用素材です。再配布は未承認で、手動の `--jpeg` 実行時だけ原本が必要です。原本がない環境では自己完結型を使用できます。
+自動テストは既存の `grayscaleJpeg()` で 2 × 1 px の単色 JPEG をバイト列から組み立てます。外部画像や手動素材の画素は使用しません。`sunrise.jpg` は Git 管理外のローカル専用素材です。再配布は未承認で、手動の `--jpeg` または `--jpeg-first` 実行時だけ原本が必要です。原本がない環境では自己完結型を使用できます。
 
 ## 実行
 
@@ -24,7 +24,8 @@
 ```sh
 pnpm build
 node test/manual/st011-prepare.mjs          # 自己完結型
-node test/manual/st011-prepare.mjs --jpeg   # 個別 JPEG あり
+node test/manual/st011-prepare.mjs --jpeg   # 個別 JPEG あり、表示は任意
+node test/manual/st011-prepare.mjs --jpeg-first  # 一覧先頭への必須表示を別途確認
 ```
 
 - `mock.ts` は CLI テストの fetchMock の読み取り用応答を使い、実際の通信や API キーを必要としません。記録上の provider は `stitch` です。プロジェクト `3011`、画面 `local-mock-st011` と `local-mock-st011-jpeg` はローカルモックです。

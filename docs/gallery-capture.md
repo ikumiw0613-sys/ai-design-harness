@@ -34,3 +34,15 @@ pnpm cli capture --run <runId> --docker-executable /usr/bin/docker --image-id "$
 `shots[].checks` は未処理の JavaScript 例外数、画像以外のリクエスト失敗・HTTP エラー数、失敗した画像 URL の数、横方向のオーバーフローの有無です。ページ由来のエラー本文や外部 URL は保存しません。検査で問題があっても撮影が完了すれば終了コード 0 です。撮影失敗は 1、CLI 引数エラーは 2、キャンセルは 130 です。途中までの PNG が残る場合があります。
 
 Issue #7 では `src/pipeline/capture.ts` の `captureRun({ root, runId, isolation: { dockerExecutable, imageId }, signal })` を呼び、`status === "captured"` の場合だけ `directory` と `shots` を使います。撮影結果は既存の run 状態や検証結果を書き換えません。
+
+## 先頭カードの JPEG を必須にする
+
+`design-to-code` に `--require-first-image asset-1` を指定すると、素材の利用承認とは別に、対象の SHA-256 と一覧の先頭作品 01（Quiet Shapes / Mika Sato）への配置を確認します。承認時だけ `place` を入力してください。ローカルの [ST-011 手順](../test/fixtures/st011-gallery/README.md) では `node test/manual/st011-prepare.mjs --jpeg-first` で新しい run を準備できます。Stitch との実通信や AI 実行はありません。
+
+取得側の `required` は素材の取得・代替の条件です。表示方針は入力マニフェストの `assetReviews` に記録します。承認済みの `use` は表示任意、さらに `requiredPlacement: "work-01"` がある JPEG は一覧先頭で表示必須、未承認・除外素材は使用禁止です。改善用の子 run にも配置指定が引き継がれます。既存 run に配置指定を後付けしないでください。
+
+機能検証の `validation.json` と撮影時の `capture.json` は別の記録です。`completed` は機能検証の完了、`captured` は画像取得の成功を示します。必須配置の合格には `imageValidation.status` が `passed` であることが必要です。未指定は `not-required`、失敗は `failed` で、失敗時の capture コマンドは終了コード 1 を返します。改善前の不一致は評価に渡し、改善後も不一致なら `REQUIRED_IMAGE_FAILED` で停止します。
+
+- 実装の `src/` に原本と同じ JPEG を置き、React から一覧先頭の `button#work-01` 内の単一の `img` として表示します。作品データや詳細画面の画像は維持します。
+- Desktop と Mobile の両方で、撮影時の初期表示領域にある画像の位置、デコード、可視性、実際に読み込んだリソースの SHA-256 を検査します。各 `after-*.png` の `shots[].image` に結果を保存します。Gallery 固有の DOM と可視部分の中央のヒットテストを使うため、画面外や他要素で覆われた画像は不合格になる場合があります。
+- 新しい `docker/capture/run.mjs` を含む撮影イメージを使ってください。古いイメージのように証拠がない場合も必須配置は合格しません。ビルド済みの CLI と信頼済みの撮影イメージで、合成 JPEG の7ケースを `node test/manual/gallery-image.mjs <Docker絶対パス> <撮影イメージID>` で確認できます。

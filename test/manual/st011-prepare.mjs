@@ -7,9 +7,10 @@ import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 import { digest, galleryMock } from "../fixtures/st011-gallery/mock.ts";
 
-const withJpeg = process.argv.length === 3 && process.argv[2] === "--jpeg";
+const firstCard = process.argv.length === 3 && process.argv[2] === "--jpeg-first";
+const withJpeg = firstCard || (process.argv.length === 3 && process.argv[2] === "--jpeg");
 if ((!withJpeg && process.argv.length !== 2) || !process.stdin.isTTY || !process.stderr.isTTY) {
-  console.error("対話端末で node test/manual/st011-prepare.mjs を実行してください。指定できる引数は --jpeg のみです。");
+  console.error("対話端末で node test/manual/st011-prepare.mjs を実行してください。指定できる引数は --jpeg または --jpeg-first です。");
   process.exit(2);
 }
 
@@ -99,7 +100,7 @@ if (withJpeg) console.error("FIX-009 Phase A / asset-1 はローカル作図の 
 let result;
 try {
   process.exitCode = await runCli(["design-to-code", "--target", target, "--project-id", projectId,
-    "--screen-id", screenId, "--prepare-only"], {
+    "--screen-id", screenId, "--prepare-only", ...(firstCard ? ["--require-first-image", "asset-1"] : [])], {
     root, signal: controller.signal, ask,
     print(message) {
       result = message;
@@ -135,6 +136,7 @@ if (process.exitCode === 0) {
     assert(photo && photo.origin === "ai" && photo.generator === "OpenAI-Codex");
     assert(photo.decision === "use" && photo.externalAI === "allowed" && photo.localUse === "allowed");
     assert.equal(photo.sha256, sunrise.sha256);
+    assert.equal(photo.requiredPlacement, firstCard ? "work-01" : undefined);
     for (const path of ["design/" + imageFile, "work/reference/" + imageFile]) {
       assert(manifest.files.some(f => f.path === path && f.sha256 === sunrise.sha256));
       const stagedSha256 = digest(readFileSync(join(runs, runId, path)));

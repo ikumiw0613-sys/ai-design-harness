@@ -495,3 +495,31 @@ it("rejects replacement bytes changed while approval is pending", async () => {
   expect(readRun(runs, last().runId).result?.error?.reason).toBe("HASH");
   expect(codex).not.toHaveBeenCalled();
 });
+
+it.each(["approve", "decline", "unknown", "non-image"])("requires a separate first-card decision (%s)", async mode => {
+  screenHtml = '<html><img src="photo.jpg"></html>';
+  const id = mode === "unknown" ? "asset-9" : mode === "non-image" ? "html" : "asset-1";
+  if (mode === "decline") deny = "place";
+  const code = await invoke([...reuse, "--prepare-only", "--require-first-image", id]);
+  expect(codex).not.toHaveBeenCalled();
+  if (mode !== "approve") {
+    expect(code).not.toBe(0);
+    expect(last().status).not.toBe("prepared");
+    return;
+  }
+  expect(code).toBe(0);
+  const manifest = verifyInputs(root, last().runId);
+  const sha256 = createHash("sha256").update(Buffer.from(jpeg, "base64")).digest("hex");
+  expect(ask.mock.calls.find(([q]) => q.includes("[place]"))?.[0]).toContain(sha256);
+  expect(manifest.assetReviews).toContainEqual(expect.objectContaining({ id, sha256, requiredPlacement: "work-01" }));
+  const prompt = readFileSync(join(runs, last().runId, "prompt.txt"), "utf8");
+  expect(prompt).toContain("asset-1 REQUIRED: copy reference/assets/asset-1.jpg");
+  expect(prompt).toContain("button#work-01");
+});
+
+it("keeps approved downloads optional without placement approval", async () => {
+  screenHtml = '<html><img src="photo.jpg"></html>';
+  expect(await invoke([...reuse, "--prepare-only"])).toBe(0);
+  expect(readFileSync(join(runs, last().runId, "prompt.txt"), "utf8")).toContain("asset-1 OPTIONAL");
+  expect(verifyInputs(root, last().runId).assetReviews?.some(r => r.requiredPlacement)).toBe(false);
+});
